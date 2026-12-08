@@ -180,8 +180,13 @@ def inflate(obj):
     c = cloth.collision_settings
     c.use_collision = USE_GRAVITY          # ohne Tisch keine Kollision nötig
     c.distance_min = 0.3
-    c.use_self_collision = False
+    c.collision_quality = 5                  # mehr Iterationen gegen Durchdringen
 
+    c.use_self_collision = True              # Folien dürfen sich nicht durchdringen
+    c.self_distance_min = 0.1                # Mindestabstand zwischen den Lagen
+    c.self_friction = 5.0
+    c.self_impulse_clamp = 0.0
+    
     s.use_pressure = True
     s.use_pressure_volume = False
 
