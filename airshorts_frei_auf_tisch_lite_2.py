@@ -19,11 +19,11 @@ RAMP_FRAMES = 60        # Druck steigt bis zu diesem Frame linear an
 DROP_HEIGHT = 5.0
 TABLE_SIZE = 300.0
 
-PRESSURE = 0.5          # stabiler Bereich laut Test: ca. 0.05 bis 1.0 (5.0 explodiert)
-TENSION = 15.0          # Blender-Standard
-COMPRESSION = 15.0      # Blender-Standard
-SHEAR = 5.0             # Blender-Standard
-BENDING = 0.5           # Blender-Standard
+PRESSURE = 1.0         # stabiler Bereich laut Test: ca. 0.05 bis 1.0 (5.0 explodiert)
+TENSION = 80.0          # Blender-Standard
+COMPRESSION = 3.0      # Blender-Standard
+SHEAR = 40.0             # Blender-Standard
+BENDING = 0.1           # Blender-Standard
 USE_GRAVITY = True      # False = nur Druck, ohne Fall und Tisch-Effekt
 
 
@@ -137,6 +137,8 @@ def create_table(z):
     table.collision.thickness_outer = 0.05
     table.display_type = 'WIRE'
     table.hide_render = True
+    table.collision.cloth_friction = 10.0
+    table.collision.damping = 0.8
     return table
 
 
@@ -164,11 +166,15 @@ def inflate(obj):
     s = cloth.settings
     s.quality = 5
     s.mass = 0.3
-    s.air_damping = 1.0
+    s.air_damping = 2.0
     s.tension_stiffness = TENSION
     s.compression_stiffness = COMPRESSION
     s.shear_stiffness = SHEAR
     s.bending_stiffness = BENDING
+    s.tension_damping = 50.0             # weniger Nachschwingen
+    s.compression_damping = 50.0
+    s.shear_damping = 50.0
+    s.bending_damping = 1.0
     s.effector_weights.gravity = 1.0 if USE_GRAVITY else 0.0
 
     c = cloth.collision_settings
