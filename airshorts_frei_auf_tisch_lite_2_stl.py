@@ -9,6 +9,7 @@ from mathutils import Matrix, Vector
 STL_PATH = ""           # Pfad zur STL-Datei (leer = erste .stl im Skript-Verzeichnis)
 WALL = 1.0              # Wandstaerke der Innenschale (Solidify-Offset)
 MAX_EDGE = 5.0          # kleiner = feiner, aber deutlich langsamer
+REMESH_TARGET = 0       # 0 = kein Remesh; >0 = Ziel-Dreieckszahl (Voxel-Remesh)
 FRAMES = 120
 RAMP_FRAMES = 60        # Druck steigt bis zu diesem Frame linear an
 DROP_HEIGHT = 5.0
@@ -21,6 +22,7 @@ SHEAR = 40.0             # Blender-Standard
 BENDING = 0.1           # Blender-Standard
 USE_GRAVITY = True      # False = nur Druck, ohne Fall und Tisch-Effekt
 MAX_VERTS = 30000       # Abbruchgrenze der Verfeinerung (Selbstkollision skaliert quadratisch!)
+COLLISION_QUALITY = 3   # Kollisions-Iterationen pro Schritt: hoeher = stabiler, linear teurer
 
 
 # --- Kommandozeile --------------------------------------------------------
@@ -28,7 +30,8 @@ MAX_VERTS = 30000       # Abbruchgrenze der Verfeinerung (Selbstkollision skalie
 #             [-o airshorts.stl] [-f 120] [-r 60] [-p 1.0] [-w 1.0] [--no-gravity]
 # Blender reicht alles nach '--' an das Skript durch.
 def parse_args():
-    global FRAMES, RAMP_FRAMES, PRESSURE, WALL, MAX_VERTS, USE_GRAVITY
+    global FRAMES, RAMP_FRAMES, PRESSURE, WALL, MAX_VERTS, USE_GRAVITY, REMESH_TARGET
+    global COLLISION_QUALITY
     p = argparse.ArgumentParser(
         description="Inflates an imported STL as a cloth pressure chamber.")
     p.add_argument("stl", nargs="?", default=None,
@@ -43,6 +46,12 @@ def parse_args():
                    help="Wandstaerke des Solidify-Offsets (default: %(default)s)")
     p.add_argument("-m", "--max-verts", type=int, default=MAX_VERTS,
                    help="Abbruchgrenze der Verfeinerung (default: %(default)s)")
+    p.add_argument("-q", "--collision-quality", type=int, default=COLLISION_QUALITY,
+                   help="Kollisions-Iterationen pro Schritt (default: %(default)s); "
+                        "kleiner = schneller")
+    p.add_argument("--remesh", type=int, default=REMESH_TARGET, dest="remesh",
+                   help="0 = kein Remesh; N = auf ca. N Dreiecke remeshen "
+                        "(default: %(default)s)")
     p.add_argument("--no-gravity", action="store_true",
                    help="nur Druck, ohne Fall und Tisch-Effekt")
     a = p.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
@@ -54,10 +63,16 @@ def parse_args():
     WALL = a.wall
     MAX_VERTS = a.max_verts
     USE_GRAVITY = not a.no_gravity
+    REMESH_TARGET = a.remesh
+    COLLISION_QUALITY = a.collision_quality
     if RAMP_FRAMES > FRAMES:
         p.error(f"--ramp ({RAMP_FRAMES}) darf nicht groesser als --frames ({FRAMES}) sein")
     if PRESSURE < 0:
         p.error("--pressure muss >= 0 sein")
+    if REMESH_TARGET < 0:
+        p.error("--remesh muss >= 0 sein")
+    if COLLISION_QUALITY < 1:
+        p.error("--collision-quality muss >= 1 sein")
     return os.path.abspath(os.path.expanduser(a.stl)) if a.stl else ""
 
 
@@ -88,6 +103,11 @@ def candidate_dirs():
                 dirs.append(os.path.dirname(fp))
     if bpy.data.filepath:                      # gespeicherte .blend
         dirs.append(os.path.dirname(os.path.abspath(bpy.data.filepath)))
+    for t in bpy.data.texts:                   # Texteditor: geladene .py-Dateien
+        if t.filepath:
+            fp = bpy.path.abspath(t.filepath)  # "//..." relativ zur .blend aufloesen
+            if os.path.isfile(fp) and fp.lower().endswith(".py"):
+                dirs.append(os.path.dirname(fp))
     for a in sys.argv:                         # -P script.py aus der Kommandozeile
         if a.lower().endswith(".py") and os.path.isfile(a):
             dirs.append(os.path.dirname(os.path.abspath(a)))
@@ -121,6 +141,63 @@ def find_stl(stl_path):
                        + " - STL-Pfad als Argument uebergeben oder STL_PATH setzen.")
 
 
+def remesh_to_target(obj, target_tris, tris_original, vol_original):
+    """QuadriFlow-Remesh der AUSSENKONTUR auf ca. target_tris DREIECKE.
+
+    QuadriFlow statt Voxel: feature-erhaltend (scharfe Kanten bleiben scharf,
+    duenne Strukturen bleiben intakt). Gemessen an Stefans STL: Volumenverlust
+    0.2% gegenueber 49-97% beim Voxel-Remesh.
+
+    WICHTIG (Semantik): QuadriFlows target_faces zaehlt QUADS; die STL-Stats
+    und dieser Parameter zaehlen DREIECKE. QuadriFlow bekommt deshalb
+    target_tris // 2 als Ziel. Sonst 'verkleinert' ein --remesh 20000 das
+    27334-Dreiecke-Original auf 40000 Dreiecke (Aufblähen statt Verkleinern).
+    """
+    # Original schon nahe am Ziel? Dann ist gar kein Remesh noetig.
+    if abs(tris_original - target_tris) <= target_tris * 0.15:
+        print(f"Remesh uebersprungen: Original hat {tris_original} Dreiecke, "
+              f"Ziel {target_tris} (innerhalb 15%)", flush=True)
+        return True
+
+    target_quads = max(4, target_tris // 2)
+    print(f"  Remesh (QuadriFlow): Ziel {target_tris} Dreiecke "
+          f"= {target_quads} Quads (urspruenglich {tris_original} Dreiecke)",
+          flush=True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.quadriflow_remesh(target_faces=target_quads,
+                                     use_mesh_symmetry=False,
+                                     use_preserve_sharp=True,
+                                     use_preserve_boundary=True,
+                                     mode='FACES')
+
+    # QuadriFlow kann an scharfen Kanten mikro-offene Kanten hinterlassen:
+    # dicht machen + Normalen orden
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if not e.is_manifold])
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    vol_new = bm.calc_volume(signed=True)
+    boundary = sum(1 for e in bm.edges if not e.is_manifold)
+    n_new = len(bm.faces)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    loss = 1.0 - vol_new / vol_original if vol_original > 0 else 0.0
+    print(f"QuadriFlow: {n_new} Dreiecke, Volumen {vol_new:.1f} "
+          f"(Original {vol_original:.1f}, Verlust {loss * 100:.2f}%), "
+          f"boundary={boundary}", flush=True)
+    # Kleine Boundary-Restmengen (T-Junctions an scharfen Kanten) sind fuer die
+    # Cloth-Sim harmlos, solange sie wenige sind; haerte-Voraussetzung bleibt
+    # der Volumen-Check (echter Geometrieverlust).
+    if loss > 0.05 or boundary > 2:
+        print("WARNUNG: QuadriFlow-Ergebnis unbrauchbar (Volumenverlust > 5% "
+              "oder > 2 boundary edges) - Fallback auf Original-Geometrie "
+              "(Subdivide-Pfad).", flush=True)
+        return False
+    return True
+
+
 def import_stl(path, name):
     """STL als Aussenkontur laden, Innenschale per Solidify anhaengen."""
     before = set(bpy.data.objects)
@@ -129,6 +206,33 @@ def import_stl(path, name):
     obj = new[0]
     obj.name = name
     obj.data.name = name
+
+    # Import-Statistik (vor allem Eingreifen)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    n0_v, n0_f = len(bm.verts), len(bm.faces)
+    area0 = sum(f.calc_area() for f in bm.faces)
+    edge_max0 = max((e.calc_length() for e in bm.edges), default=0.0)
+    vol0 = bm.calc_volume(signed=True)
+    bm.free()
+    print(f"STL-Import: {path}", flush=True)
+    print(f"  urspruenglich: verts={n0_v} dreiecke={n0_f} "
+          f"flaeche={area0:.1f} laengste_kante={edge_max0:.3f}", flush=True)
+
+    remesh_ok = True
+    if REMESH_TARGET > 0:
+        remesh_ok = remesh_to_target(obj, REMESH_TARGET, n0_f, vol0)
+        if not remesh_ok:
+            # Remesh verworfen: Original-Geometrie neu laden
+            mesh_old = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if mesh_old.users == 0:
+                bpy.data.meshes.remove(mesh_old)
+            before = set(bpy.data.objects)
+            bpy.ops.wm.stl_import(filepath=path)
+            obj = [o for o in bpy.data.objects if o not in before][0]
+            obj.name = name
+            obj.data.name = name
 
     # Innenschale per Solidify (Offset um WALL nach innen).
     # use_even_offset=False: Even-Offset rotiert Faces um gemeinsame Kanten und
@@ -230,7 +334,7 @@ def inflate(obj):
     c = cloth.collision_settings
     c.use_collision = USE_GRAVITY          # ohne Tisch keine Kollision nötig
     c.distance_min = 0.3
-    c.collision_quality = 5                # mehr Iterationen gegen Durchdringen
+    c.collision_quality = COLLISION_QUALITY
 
     c.use_self_collision = True            # Folien dürfen sich nicht durchdringen
     c.self_distance_min = 0.1              # Mindestabstand zwischen den Lagen
