@@ -3,6 +3,7 @@ import bpy
 import bmesh
 import os
 import sys
+import numpy as np
 from mathutils import Matrix, Vector
 
 # --- Parameter (defaults, overridable via command line) -----------------
@@ -23,6 +24,12 @@ BENDING = 0.1           # Blender-Standard
 USE_GRAVITY = True      # False = nur Druck, ohne Fall und Tisch-Effekt
 MAX_VERTS = 30000       # Abbruchgrenze der Verfeinerung (Selbstkollision skaliert quadratisch!)
 COLLISION_QUALITY = 3   # Kollisions-Iterationen pro Schritt: hoeher = stabiler, linear teurer
+STRESS_SCALE = 0.15     # Zug-Dehnung (strain), die dem Rot-Ende der Farbskala entspricht;
+                        # 0 = Faerbung aus. Tipp: nach einem Blick auf die Console-
+                        # Ausgabe "strain max" kalibrieren (Rot-Ende ~ max strain).
+STRESS_START_FRAME = 6  # Strain-Messung beginnt hier: davor faellt das Objekt auf
+                        # den Tisch (Impact-Spitzen bis 400% wuerden die Skala
+                        # einfrieren). Nach der Auftreffphase starten.
 
 
 # --- Kommandozeile --------------------------------------------------------
@@ -31,7 +38,7 @@ COLLISION_QUALITY = 3   # Kollisions-Iterationen pro Schritt: hoeher = stabiler,
 # Blender reicht alles nach '--' an das Skript durch.
 def parse_args():
     global FRAMES, RAMP_FRAMES, PRESSURE, WALL, MAX_VERTS, USE_GRAVITY, REMESH_TARGET
-    global COLLISION_QUALITY
+    global COLLISION_QUALITY, STRESS_SCALE, STRESS_START_FRAME
     p = argparse.ArgumentParser(
         description="Inflates an imported STL as a cloth pressure chamber.")
     p.add_argument("stl", nargs="?", default=None,
@@ -49,6 +56,12 @@ def parse_args():
     p.add_argument("-q", "--collision-quality", type=int, default=COLLISION_QUALITY,
                    help="Kollisions-Iterationen pro Schritt (default: %(default)s); "
                         "kleiner = schneller")
+    p.add_argument("-s", "--stress-scale", type=float, default=STRESS_SCALE,
+                   help="Zug-Dehnung (strain), die dem Rot-Ende der Farb-"
+                        "skala entspricht; 0 = Faerbung aus (default: %(default)s)")
+    p.add_argument("--stress-start-frame", type=int, default=STRESS_START_FRAME,
+                   help="Frame, ab dem der Strain gemessen wird (default: "
+                        "%(default)s); davor wird neutral gruen angezeigt")
     p.add_argument("--remesh", type=int, default=REMESH_TARGET, dest="remesh",
                    help="0 = kein Remesh; N = auf ca. N Dreiecke remeshen "
                         "(default: %(default)s)")
@@ -65,6 +78,8 @@ def parse_args():
     USE_GRAVITY = not a.no_gravity
     REMESH_TARGET = a.remesh
     COLLISION_QUALITY = a.collision_quality
+    STRESS_SCALE = a.stress_scale
+    STRESS_START_FRAME = a.stress_start_frame
     if RAMP_FRAMES > FRAMES:
         p.error(f"--ramp ({RAMP_FRAMES}) darf nicht groesser als --frames ({FRAMES}) sein")
     if PRESSURE < 0:
@@ -73,6 +88,10 @@ def parse_args():
         p.error("--remesh muss >= 0 sein")
     if COLLISION_QUALITY < 1:
         p.error("--collision-quality muss >= 1 sein")
+    if STRESS_SCALE < 0:
+        p.error("--stress-scale muss >= 0 sein")
+    if STRESS_START_FRAME < 1:
+        p.error("--stress-start-frame muss >= 1 sein")
     return os.path.abspath(os.path.expanduser(a.stl)) if a.stl else ""
 
 
@@ -283,6 +302,139 @@ def prepare_chamber(obj):
     print("verts nach prepare_chamber:", len(obj.data.vertices))
 
 
+def freeze_rest_lengths(obj):
+    """Ruhe-Kantenlaengen als Edge-Float-Attribut 'rest_length' einfrieren.
+
+    Muss NACH der Verfeinerung und VOR der Simulation laufen: die Topologie
+    aendert sich danach nicht mehr, nur die Positionen (Cloth). Das Attribut
+    ueberlebt den Cloth-Modifier und ist die Referenz fuer die Zug-Dehnung.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    layer = bm.edges.layers.float.new("rest_length")
+    for e in bm.edges:
+        e[layer] = e.calc_length()
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    print("rest_length eingefroren:", len(obj.data.edges), "Kanten", flush=True)
+
+
+def stress_init(obj):
+    """Ruhelaengen + Vertex-Grad als NumPy-Arrays erfassen (nach Verfeinerung).
+
+    Claude-Ansatz: foreach_get/get auf Mesh-Ebene ist C-schnell und das
+    Farb-Attribut landet im BASE-Mesh -> im Solid-Shading ueber
+    Viewport-Overlay 'Attribut' sichtbar (GN-Attribute erscheinen nur in
+    Material-Preview/Rendered).
+    """
+    import numpy as np
+    me = obj.data
+    ed = np.array([e.vertices[:] for e in me.edges])
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    rest = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1)
+    deg = np.bincount(ed.ravel(), minlength=len(me.vertices)).clip(1)
+    if "Stress" not in me.color_attributes:
+        me.color_attributes.new("Stress", 'FLOAT_COLOR', 'POINT')
+    # Startfarbe: alles gruen
+    n = len(me.vertices)
+    rgba = np.zeros((n, 4))
+    rgba[:, 1] = 0.75
+    rgba[:, 3] = 1.0
+    me.color_attributes["Stress"].data.foreach_set("color", rgba.ravel())
+    me.update()
+    return ed, rest, deg
+
+
+def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2):
+    """Betrag der Dehnung (Zug + Kompression), auf Vertices mitteln, als
+    Vertexfarbe schreiben.
+
+    strain = |l_aktuell - l_rest| / l_rest
+    Farbskala linear: 0 -> Gruen, stress_scale/2 -> Gelb, stress_scale -> Rot.
+    peak: max ueber alle Frames (optional; AUS lassen fuer dynamische Farben,
+    die dem aktuellen Frame folgen).
+
+    smooth_iterations: Anzahl Glaettungspasses ueber die Vertex-Nachbarschaft.
+    Die Cloth-Sim erzeugt hochfrequente Knitterfalten (Buckling-Artefakte der
+    diskreten Loesung), die als "zufaelliges" Farb Rauschen erscheinen -
+    Nachbar-Mittelung glättet sie zu technisch interpretierbaren Bereichen.
+    """
+    import numpy as np
+    ed, rest, deg = state
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    n = len(ev.data.vertices)
+    co = np.empty(n * 3)
+    ev.data.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    length = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1)
+    strain = np.abs(length - rest) / rest              # Betrag (Zug + Kompression)
+    v = np.zeros(n)
+    np.add.at(v, ed[:, 0], strain)
+    np.add.at(v, ed[:, 1], strain)
+    v /= deg
+
+    # Glaettung: Nachbar-Mittelung ueber die Vertex-Adjazenz (sparse-free,
+    # per bincount - C-Schnelligkeit). Jede Runde ersetzt v durch den Mean
+    # aus sich selbst + allen Nachbarn (jaccard-gewichtet implizit).
+    src = np.concatenate([ed[:, 0], ed[:, 1]])
+    dst = np.concatenate([ed[:, 1], ed[:, 0]])
+    for _ in range(max(0, smooth_iterations)):
+        s = np.bincount(src, weights=v[dst], minlength=n)
+        c = np.bincount(src, minlength=n)
+        v = (v + s / np.maximum(c, 1)) / 2.0
+
+    if peak is not None:
+        v = np.maximum(v, peak)
+    t = np.clip(v / stress_scale, 0, 1)
+    r = np.minimum(1.0, 2 * t)                 # gruen -> gelb -> rot
+    g = np.minimum(1.0, 2 * (1 - t))
+    rgba = np.stack([r, g, np.zeros(n), np.ones(n)], axis=1).ravel()
+    obj.data.color_attributes["Stress"].data.foreach_set("color", rgba)
+    obj.data.update()
+    return v
+
+
+def add_stress_material(obj):
+    """Material, das das 'Stress'-Farbattribut anzeigt, + Viewport-Setup.
+
+    WICHTIG (Anzeige): Das 'Stress'-Attribut lebt im BASE-Mesh. Sichtbar ist es
+    - im Solid-Shading: Viewport-Shading-Option 'Farbe' = 'Attribut' (Color Type
+      = 'Stress'), ODER
+    - im Material-Preview/Rendered: ueber den Attribute-Node im Material.
+    Diese Funktion konfiguriert alle 3D-Views entsprechend, damit es sofort
+    sichtbar ist.
+    """
+    mat = bpy.data.materials.new("StressMaterial")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    if bsdf is None:
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = "Stress"
+    attr.attribute_type = 'GEOMETRY'
+    nt.links.new(attr.outputs["Color"], bsdf.inputs["Base Color"])
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    mat.diffuse_color = (0.0, 0.75, 0.0, 1.0)   # Fallback im Solid-Shading
+
+    # Alle 3D-Views: Material-Preview-Shading (zeigt das Attribut-Material)
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            for space in area.spaces:
+                if space.type == 'VIEW_3D':
+                    space.shading.type = 'MATERIAL'
+                    space.shading.use_scene_world = False
+                    space.shading.use_scene_lights = False
+    print("StressMaterial angehaengt (Attribute-Node 'Stress'), "
+          "3D-Views auf Material-Preview gestellt", flush=True)
+
+
 def create_table(z):
     bpy.ops.mesh.primitive_plane_add(size=TABLE_SIZE, location=(0.0, 0.0, z))
     table = bpy.context.object
@@ -354,6 +506,38 @@ def inflate(obj):
     cloth.point_cache.frame_start = 1
     cloth.point_cache.frame_end = FRAMES
 
+    # Zug-Spannungs-Faerbung: NumPy-Pipeline (schreibt ins BASE-Mesh -> im
+    # Solid-Shading sichtbar). Material nur einmal anhaengen; das per-Frame-
+    # Update passiert in der Schleife unten (stress_update).
+    # Stress-Verlauf erst ab STRESS_START_FRAME messen: davor faellt das Objekt
+    # aus DROP_HEIGHT auf den Tisch - der Aufprall erzeugt Extrem-Strains
+    # (bis 400%), die via Peak-Tracking die Skala fuer den Rest der Animation
+    # einfrieren wuerden.
+    # Peak-Tracking ist STANDARDMAESSIG AUS: Farben folgen dem aktuellen Frame
+    # (dynamisch beim Aufblasen).
+    state = None
+    if STRESS_SCALE > 0:
+        add_stress_material(obj)
+        state = stress_init(obj)
+        # state am Objekt speichern: der frame_change_post-Handler braucht
+        # sie fuer Live-Updates beim Scrubben in der GUI. ed als INT (Kanten-
+        # Indizes, keine Floats - numpy fancy indexing mit floats wirft).
+        obj["stress_state_ed"] = state[0].ravel().astype(int).tolist()
+        obj["stress_state_rest"] = state[1].tolist()
+        obj["stress_state_deg"] = state[2].tolist()
+
+        def stress_frame_handler(scene):
+            o = bpy.data.objects.get(obj.name)
+            if o is None or STRESS_SCALE <= 0:
+                return
+            ed = np.array(o["stress_state_ed"], dtype=int).reshape(-1, 2)
+            rest = np.array(o["stress_state_rest"])
+            deg = np.array(o["stress_state_deg"])
+            stress_update(o, (ed, rest, deg), STRESS_SCALE, None)
+
+        if stress_frame_handler not in bpy.app.handlers.frame_change_post:
+            bpy.app.handlers.frame_change_post.append(stress_frame_handler)
+
     scene = bpy.context.scene
     scene.use_gravity = True
     scene.gravity = (0.0, 0.0, -9.81)
@@ -361,12 +545,23 @@ def inflate(obj):
 
     print("STL min z (Start) =", min_z + (DROP_HEIGHT if USE_GRAVITY else 0.0),
           "| Tisch z =", min_z if USE_GRAVITY else "-", flush=True)
+    peak = None
     for f in range(1, FRAMES + 1):
         scene.frame_set(f)
         print("Frame", f, "fertig", flush=True)
         if f in (1, 5, 15, 30, 60, 90, FRAMES):
             zmin, zmax, vol = evaluated_stats(obj)
-            print(f"Frame {f:3d}: z {zmin:7.2f} .. {zmax:7.2f} | Volumen {vol:9.1f}")
+            line = (f"Frame {f:3d}: z {zmin:7.2f} .. {zmax:7.2f} | Volumen {vol:9.1f}")
+            # strain-Statistik des aktuellen Frames (aus den Live-Farben)
+            if state is not None and f >= STRESS_START_FRAME:
+                ca = obj.data.color_attributes.get("Stress")
+                if ca:
+                    cols = np.empty(len(ca.data) * 4)
+                    ca.data.foreach_get("color", cols)
+                    cols = cols.reshape(-1, 4)
+                    line += (f" | Farbe r mean {cols[:,0].mean():.2f} "
+                             f"max {cols[:,0].max():.2f}")
+            print(line, flush=True)
     return obj
 
 
@@ -381,5 +576,6 @@ if boundary:
     print("WARNUNG: Mesh ist nicht dicht (boundary edges =", boundary,
           ") - Solidify/Druck werden falsch arbeiten!")
 prepare_chamber(solid)
+freeze_rest_lengths(solid)
 inflate(solid)
 bpy.context.scene.frame_set(1)
