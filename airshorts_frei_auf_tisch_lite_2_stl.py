@@ -183,6 +183,35 @@ def find_stl(stl_path):
                        + " - STL-Pfad als Argument uebergeben oder STL_PATH setzen.")
 
 
+QF_ABORT_MAX_TRIES = 6   # Max. Iterationen der QuadriFlow/Decimate-Annaeherung
+
+
+def _qf_ok(obj, tris_before):
+    """QuadriFlow-Abruch erkennen: Dreieckszahl unveraendert = abgebrochen
+    (Blender-Bug bei bestimmten Meshes: sofortiger Abbruch mit irrefuehrender
+    Manifold-Warnung, ohne zu rechnen)."""
+    return len(obj.data.polygons) != tris_before
+
+
+def _decimate(obj, ratio):
+    """Mesh per Decimate-Modifier auf ratio*kantezahl verkleinern.
+    Gibt die neue Dreieckszahl zurueck."""
+    mod = obj.modifiers.new("PreDecimate", 'DECIMATE')
+    mod.ratio = ratio
+    bpy.ops.object.modifier_apply(modifier="PreDecimate")
+    return len(obj.data.polygons)
+
+
+def _qf_run(obj, target_quads):
+    """QuadriFlow-Aufruf mit einheitlichen Parametern."""
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.quadriflow_remesh(target_faces=target_quads,
+                                     use_mesh_symmetry=False,
+                                     use_preserve_sharp=True,
+                                     use_preserve_boundary=True,
+                                     mode='FACES')
+
+
 def remesh_to_target(obj, target_tris, tris_original, vol_original):
     """QuadriFlow-Remesh der AUSSENKONTUR auf ca. target_tris DREIECKE.
 
@@ -194,6 +223,16 @@ def remesh_to_target(obj, target_tris, tris_original, vol_original):
     und dieser Parameter zaehlen DREIECKE. QuadriFlow bekommt deshalb
     target_tris // 2 als Ziel. Sonst 'verkleinert' ein --remesh 20000 das
     27334-Dreiecke-Original auf 40000 Dreiecke (Aufblähen statt Verkleinern).
+
+    Robustheit (QuadriFlow-Abruch-Bug): QuadriFlow bricht bei manchen Meshes
+    sofort ab (irrefuehrende Manifold-Warnung, obwohl das Mesh manifold ist -
+    bei test.stl ab ~150k Dreiecken, bei anderen Meshes erst viel spaeter).
+    Strategie: QuadriFlow zuerst direkt versuchen; bei sofortigem Abbruch
+    wird dezimiert - der neue Eingabewert liegt zunaechst in der MITTE
+    zwischen Quelle und Ziel -, dann erneut QuadriFlow, und so weiter
+    (binaere Annaeherung), bis QuadriFlow nimmt oder das Mesh so klein ist,
+    dass Decimate allein das Ziel treffen kann. Max. QF_ABORT_MAX_TRIES
+    Iterationen.
     """
     # Original schon nahe am Ziel? Dann ist gar kein Remesh noetig.
     if abs(tris_original - target_tris) <= target_tris * 0.15:
@@ -205,12 +244,43 @@ def remesh_to_target(obj, target_tris, tris_original, vol_original):
     print(f"  Remesh (QuadriFlow): Ziel {target_tris} Dreiecke "
           f"= {target_quads} Quads (urspruenglich {tris_original} Dreiecke)",
           flush=True)
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.quadriflow_remesh(target_faces=target_quads,
-                                     use_mesh_symmetry=False,
-                                     use_preserve_sharp=True,
-                                     use_preserve_boundary=True,
-                                     mode='FACES')
+
+    src_tris = len(obj.data.polygons)          # aktuelle Quelle (Dreiecke)
+    lo = target_tris                            # untere Grenze (nimmt QF sicher)
+    hi = src_tris                               # obere Grenze (Abbruch gemessen)
+    ok = False
+    for attempt in range(1, QF_ABORT_MAX_TRIES + 1):
+        tris_before = len(obj.data.polygons)
+        _qf_run(obj, target_quads)
+        if _qf_ok(obj, tris_before):
+            ok = True
+            break
+        # Abbruch: Eingabemenge halbieren (binaere Annaeherung Richtung Ziel,
+        # damit kein Decimate-Sprung zu weit unter das gewuenschte Detail geht)
+        mid = max(target_tris, (src_tris + lo) // 2)
+        if mid >= tris_before:
+            # Nichts mehr zu holen: Decimate allein zum Ziel (Notausgang)
+            print(f"  Versuch {attempt}: QuadriFlow bricht weiterhin ab - "
+                  f"Notausgang: Decimate direkt auf {target_tris}", flush=True)
+            _decimate(obj, target_tris / max(1, tris_before))
+            ok = len(obj.data.polygons) <= tris_before * 0.98
+            break
+        print(f"  Versuch {attempt}: QuadriFlow bricht sofort ab - Decimate "
+              f"auf {mid} Dreiecke (Mitte zwischen {lo} und {src_tris})",
+              flush=True)
+        new_n = _decimate(obj, mid / max(1, tris_before))
+        if new_n >= tris_before:
+            print("WARNUNG: Decimate verkleinert nicht mehr - Fallback auf "
+                  "Original-Geometrie (Subdivide-Pfad).", flush=True)
+            return False
+        src_tris = new_n
+        hi = tris_before
+    if not ok:
+        print("WARNUNG: QuadriFlow auch nach "
+              f"{QF_ABORT_MAX_TRIES} Annaeherungs-Versuchen ohne Ergebnis - "
+              "Fallback auf Original-Geometrie (Subdivide-Pfad).",
+              flush=True)
+        return False
 
     # QuadriFlow kann an scharfen Kanten mikro-offene Kanten hinterlassen:
     # dicht machen + Normalen orden
@@ -681,9 +751,14 @@ def inflate(obj):
                   f"mean {v.mean():.4f}", flush=True)
     # Farben aus den Strains (Skala einmal ueber alle Frames: p95 des Maximums
     # ueber die Zeit, damit die Skala frame-uebergreifend konsistent ist)
-    all_v = np.concatenate(list(strain_frames.values()))
-    scale = float(np.percentile(all_v, 95)) if STRESS_AUTO else STRESS_SCALE
-    scale = max(scale, 1e-9)
+    if strain_frames:
+        all_v = np.concatenate(list(strain_frames.values()))
+        scale = float(np.percentile(all_v, 95)) if STRESS_AUTO else STRESS_SCALE
+        scale = max(scale, 1e-9)
+    else:
+        # Kein Messbereich (z.B. -f < STRESS_START_FRAME): Skala egal, Farben
+        # bleiben gruen (stress_baked enthaelt nur den gruenen Pseudo-Frame 0)
+        scale = STRESS_SCALE or 1.0
     for f, v in strain_frames.items():
         t = np.clip(v / scale, 0, 1)
         r = np.minimum(1.0, 2 * t)
