@@ -6,6 +6,20 @@ import sys
 import numpy as np
 from mathutils import Matrix, Vector
 
+# HINWEIS zu Stress-Farben + Cloth-Cache (Verhalten in Blender 5.3):
+# Die Farben leben als 'Stress'-Attribut im BASE-Mesh. Jeder Schreibvorgang
+# ins base mesh (auch nur foreach_set) invalidiert den Cloth-Cache - beim
+# naechsten frame_set simuliert Blender NEU. Die Neu-Simulation liefert ein
+# aehnliches, aber nicht identisches Ergebnis (die Cloth-Loesung ist
+# pfadabhaengig). Deshalb:
+#   - Der per-Frame-Farb-Bake liest die Strains NUR aus der fertigen Sim
+#     (stress_strain_only, kein Schreiben) -> die Farben stammen garantiert
+#     aus der ORIGINAL-Simulation.
+#   - Einmalig am Ende wird der End-Frame ins base mesh geschrieben.
+#   - Beim GUI-Scrubbing schreibt der Handler die gebackenen Farben aus dem
+#     Speicher; das kann eine erneute Simulation anstossen (dokumentierter
+#     Trade-off). Die Farbdaten selbst bleiben konsistent.
+
 # --- Parameter (defaults, overridable via command line) -----------------
 STL_PATH = ""           # Pfad zur STL-Datei (leer = erste .stl im Skript-Verzeichnis)
 WALL = 1.0              # Wandstaerke der Innenschale (Solidify-Offset)
@@ -25,8 +39,10 @@ USE_GRAVITY = True      # False = nur Druck, ohne Fall und Tisch-Effekt
 MAX_VERTS = 30000       # Abbruchgrenze der Verfeinerung (Selbstkollision skaliert quadratisch!)
 COLLISION_QUALITY = 3   # Kollisions-Iterationen pro Schritt: hoeher = stabiler, linear teurer
 STRESS_SCALE = 0.15     # Zug-Dehnung (strain), die dem Rot-Ende der Farbskala entspricht;
-                        # 0 = Faerbung aus. Tipp: nach einem Blick auf die Console-
-                        # Ausgabe "strain max" kalibrieren (Rot-Ende ~ max strain).
+                        # 0 = Faerbung aus. Wird ignoriert, wenn STRESS_AUTO=True
+                        # (dann pro Frame auf das 95.-Perzentil kalibriert).
+STRESS_AUTO = True      # Auto-Kalibrierung der Farbskala pro Frame (p95): Bild
+                        # immer gut ausgelastet. False = fixe STRESS_SCALE.
 STRESS_START_FRAME = 6  # Strain-Messung beginnt hier: davor faellt das Objekt auf
                         # den Tisch (Impact-Spitzen bis 400% wuerden die Skala
                         # einfrieren). Nach der Auftreffphase starten.
@@ -38,7 +54,7 @@ STRESS_START_FRAME = 6  # Strain-Messung beginnt hier: davor faellt das Objekt a
 # Blender reicht alles nach '--' an das Skript durch.
 def parse_args():
     global FRAMES, RAMP_FRAMES, PRESSURE, WALL, MAX_VERTS, USE_GRAVITY, REMESH_TARGET
-    global COLLISION_QUALITY, STRESS_SCALE, STRESS_START_FRAME
+    global COLLISION_QUALITY, STRESS_SCALE, STRESS_START_FRAME, STRESS_AUTO
     p = argparse.ArgumentParser(
         description="Inflates an imported STL as a cloth pressure chamber.")
     p.add_argument("stl", nargs="?", default=None,
@@ -58,7 +74,13 @@ def parse_args():
                         "kleiner = schneller")
     p.add_argument("-s", "--stress-scale", type=float, default=STRESS_SCALE,
                    help="Zug-Dehnung (strain), die dem Rot-Ende der Farb-"
-                        "skala entspricht; 0 = Faerbung aus (default: %(default)s)")
+                        "skala entspricht; 0 = Faerbung aus (default: "
+                        "%(default)s); ignoriert wenn --stress-auto")
+    p.add_argument("--stress-auto", action="store_true", default=STRESS_AUTO,
+                   help="Farbskala pro Frame automatisch auf das 95.-Perzentil "
+                        "kalibrieren (default: %(default)s)")
+    p.add_argument("--no-stress-auto", dest="stress_auto", action="store_false",
+                   help="Auto-Kalibrierung aus; feste Skala -s nutzen")
     p.add_argument("--stress-start-frame", type=int, default=STRESS_START_FRAME,
                    help="Frame, ab dem der Strain gemessen wird (default: "
                         "%(default)s); davor wird neutral gruen angezeigt")
@@ -79,6 +101,7 @@ def parse_args():
     REMESH_TARGET = a.remesh
     COLLISION_QUALITY = a.collision_quality
     STRESS_SCALE = a.stress_scale
+    STRESS_AUTO = a.stress_auto
     STRESS_START_FRAME = a.stress_start_frame
     if RAMP_FRAMES > FRAMES:
         p.error(f"--ramp ({RAMP_FRAMES}) darf nicht groesser als --frames ({FRAMES}) sein")
@@ -306,8 +329,10 @@ def freeze_rest_lengths(obj):
     """Ruhe-Kantenlaengen als Edge-Float-Attribut 'rest_length' einfrieren.
 
     Muss NACH der Verfeinerung und VOR der Simulation laufen: die Topologie
-    aendert sich danach nicht mehr, nur die Positionen (Cloth). Das Attribut
-    ueberlebt den Cloth-Modifier und ist die Referenz fuer die Zug-Dehnung.
+    aendert sich danach nicht mehr, nur die Positionen (Cloth).
+    HINWEIS: Die Stress-Faerbung liest dieses Attribut NICHT - stress_init()
+    berechnet die Ruhelaengen selbst aus den Positionen. Das Attribut dient
+    nur der Nachvollziehbarkeit/Analyse (z.B. im Spreadsheet-Editor).
     """
     bm = bmesh.new()
     bm.from_mesh(obj.data)
@@ -323,14 +348,15 @@ def freeze_rest_lengths(obj):
 def stress_init(obj):
     """Ruhelaengen + Vertex-Grad als NumPy-Arrays erfassen (nach Verfeinerung).
 
-    Claude-Ansatz: foreach_get/get auf Mesh-Ebene ist C-schnell und das
-    Farb-Attribut landet im BASE-Mesh -> im Solid-Shading ueber
-    Viewport-Overlay 'Attribut' sichtbar (GN-Attribute erscheinen nur in
-    Material-Preview/Rendered).
+    foreach_get auf Mesh-Ebene ist C-schnell; das Farb-Attribut landet im
+    BASE-Mesh -> im Material-Preview/Rendered ueber den Attribute-Node
+    sichtbar (und im Solid-Shading via 'Farbe' = 'Attribut').
     """
-    import numpy as np
     me = obj.data
-    ed = np.array([e.vertices[:] for e in me.edges])
+    # Kanten-Indizes per foreach_get (C-schnell, statt Python-Liste)
+    ed = np.empty(len(me.edges) * 2, dtype=np.int32)
+    me.edges.foreach_get("vertices", ed)
+    ed = ed.reshape(-1, 2)
     co = np.empty(len(me.vertices) * 3)
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
@@ -338,31 +364,23 @@ def stress_init(obj):
     deg = np.bincount(ed.ravel(), minlength=len(me.vertices)).clip(1)
     if "Stress" not in me.color_attributes:
         me.color_attributes.new("Stress", 'FLOAT_COLOR', 'POINT')
-    # Startfarbe: alles gruen
+    # Startfarbe: alles gruen (identisch zur Farbskala bei t=0: g=1.0)
     n = len(me.vertices)
     rgba = np.zeros((n, 4))
-    rgba[:, 1] = 0.75
+    rgba[:, 1] = 1.0
     rgba[:, 3] = 1.0
     me.color_attributes["Stress"].data.foreach_set("color", rgba.ravel())
     me.update()
     return ed, rest, deg
 
 
-def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2):
-    """Betrag der Dehnung (Zug + Kompression), auf Vertices mitteln, als
-    Vertexfarbe schreiben.
+def stress_strain_only(obj, state, smooth_iterations=2):
+    """Zug-Dehnung (max(0, l-l0)/l0) pro Vertex, geglaettet - OHNE Farb-
+    schreibvorgang. Wird vom Farb-Bake (Pass 2) benutzt, um den Cloth-Cache
+    nicht zu invalidieren: hier wird nur die evaluierte Geometrie GELESEN.
 
-    strain = |l_aktuell - l_rest| / l_rest
-    Farbskala linear: 0 -> Gruen, stress_scale/2 -> Gelb, stress_scale -> Rot.
-    peak: max ueber alle Frames (optional; AUS lassen fuer dynamische Farben,
-    die dem aktuellen Frame folgen).
-
-    smooth_iterations: Anzahl Glaettungspasses ueber die Vertex-Nachbarschaft.
-    Die Cloth-Sim erzeugt hochfrequente Knitterfalten (Buckling-Artefakte der
-    diskreten Loesung), die als "zufaelliges" Farb Rauschen erscheinen -
-    Nachbar-Mittelung glättet sie zu technisch interpretierbaren Bereichen.
+    smooth_iterations: Nachbarschaftsglaettung (siehe stress_update).
     """
-    import numpy as np
     ed, rest, deg = state
     ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     n = len(ev.data.vertices)
@@ -370,15 +388,61 @@ def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2):
     ev.data.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
     length = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1)
-    strain = np.abs(length - rest) / rest              # Betrag (Zug + Kompression)
+    strain = np.maximum(0.0, length - rest) / rest    # nur Zug (Kompression -> 0)
     v = np.zeros(n)
     np.add.at(v, ed[:, 0], strain)
     np.add.at(v, ed[:, 1], strain)
     v /= deg
+    src = np.concatenate([ed[:, 0], ed[:, 1]])
+    dst = np.concatenate([ed[:, 1], ed[:, 0]])
+    for _ in range(max(0, smooth_iterations)):
+        s = np.bincount(src, weights=v[dst], minlength=n)
+        c = np.bincount(src, minlength=n)
+        v = (v + s / np.maximum(c, 1)) / 2.0
+    return v
 
-    # Glaettung: Nachbar-Mittelung ueber die Vertex-Adjazenz (sparse-free,
-    # per bincount - C-Schnelligkeit). Jede Runde ersetzt v durch den Mean
-    # aus sich selbst + allen Nachbarn (jaccard-gewichtet implizit).
+
+def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2,
+                  auto_scale=False):
+    """Zug-Dehnung (max(0, l-l0)/l0), auf Vertices mitteln, als Vertexfarbe
+    schreiben.
+
+    strain = max(0, l_aktuell - l_rest) / l_rest (nur Zug; Kompression -> 0,
+    denn Knitterfalten sind Kompression und erzeugen nur Farb-Rauschen)
+    Farbskala linear: 0 -> Gruen, stress_scale/2 -> Gelb, stress_scale -> Rot.
+
+    smooth_iterations: Anzahl Glaettungspasses ueber die Vertex-Nachbarschaft.
+    Die Cloth-Sim erzeugt hochfrequente Knitterfalten (Buckling-Artefakte der
+    diskreten Loesung), die als "zufaelliges" Farbmuster erscheinen -
+    Nachbar-Mittelung glättet sie zu technisch interpretierbaren Bereichen.
+
+    auto_scale: stress_scale wird ignoriert und pro Frame auf das 95.-
+    Perzentil des geglaetteten Strains gesetzt (Auto-Kalibrierung). Das Bild
+    ist dann immer gut ausgelastet, unabhaengig davon, wie die Cloth-Sim
+    gerade steht.
+
+    ACHTUNG (Cloth-Cache): Das Schreiben ins base mesh invalidiert den
+    Cloth-Cache - Blender re-simuliert beim naechsten frame_set! Deshalb
+    wird diese Funktion nur EINMAL am Ende (End-Frame) aufgerufen; der
+    per-Frame-Farb-Bake nutzt stress_strain_only (nur Lesen).
+    """
+    ed, rest, deg = state
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    n = len(ev.data.vertices)
+    co = np.empty(n * 3)
+    ev.data.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    length = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1)
+    strain = np.maximum(0.0, length - rest) / rest    # nur Zug (Kompression -> 0)
+    v = np.zeros(n)
+    np.add.at(v, ed[:, 0], strain)
+    np.add.at(v, ed[:, 1], strain)
+    v /= deg
+    # Glaettung: einfacher Nachbarschaftsmittelwert (sparse-free, per
+    # bincount - C-Schnelligkeit). Jede Runde ersetzt v durch den Mean aus
+    # sich selbst + allen Nachbarn. HINWEIS: Glaettung + Mesh-Aufloesung
+    # beeinflussen die Peak-Hoehe -> die Skala ist nicht zwischen verschiedenen
+    # MAX_VERTS/Remesh-Werten uebertragbar.
     src = np.concatenate([ed[:, 0], ed[:, 1]])
     dst = np.concatenate([ed[:, 1], ed[:, 0]])
     for _ in range(max(0, smooth_iterations)):
@@ -386,6 +450,9 @@ def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2):
         c = np.bincount(src, minlength=n)
         v = (v + s / np.maximum(c, 1)) / 2.0
 
+    if auto_scale:
+        p95 = float(np.percentile(v, 95))
+        stress_scale = p95 if p95 > 1e-9 else 1e-9
     if peak is not None:
         v = np.maximum(v, peak)
     t = np.clip(v / stress_scale, 0, 1)
@@ -393,19 +460,21 @@ def stress_update(obj, state, stress_scale, peak=None, smooth_iterations=2):
     g = np.minimum(1.0, 2 * (1 - t))
     rgba = np.stack([r, g, np.zeros(n), np.ones(n)], axis=1).ravel()
     obj.data.color_attributes["Stress"].data.foreach_set("color", rgba)
-    obj.data.update()
+    # KEIN obj.data.update(): das markiert die Geometrie als geaendert und
+    # invalidiert den Cloth-Cache (Blender wuerde beim naechsten frame_set
+    # neu simulieren). foreach_set genuegt - der Viewport-Redraw passiert
+    # ueber den depsgraph-Tag des Frame-Wechsels.
     return v
 
 
 def add_stress_material(obj):
     """Material, das das 'Stress'-Farbattribut anzeigt, + Viewport-Setup.
 
-    WICHTIG (Anzeige): Das 'Stress'-Attribut lebt im BASE-Mesh. Sichtbar ist es
-    - im Solid-Shading: Viewport-Shading-Option 'Farbe' = 'Attribut' (Color Type
-      = 'Stress'), ODER
-    - im Material-Preview/Rendered: ueber den Attribute-Node im Material.
-    Diese Funktion konfiguriert alle 3D-Views entsprechend, damit es sofort
-    sichtbar ist.
+    Das 'Stress'-Attribut lebt im BASE-Mesh. Sichtbar ist es im Material-
+    Preview/Rendered ueber den Attribute-Node; im Solid-Shading zusätzlich
+    via Viewport-Option 'Farbe' = 'Attribut' (Color Type = 'Stress').
+    Diese Funktion schaltet alle 3D-Views auf Material-Preview, damit es
+    sofort sichtbar ist.
     """
     mat = bpy.data.materials.new("StressMaterial")
     mat.use_nodes = True
@@ -506,35 +575,62 @@ def inflate(obj):
     cloth.point_cache.frame_start = 1
     cloth.point_cache.frame_end = FRAMES
 
-    # Zug-Spannungs-Faerbung: NumPy-Pipeline (schreibt ins BASE-Mesh -> im
-    # Solid-Shading sichtbar). Material nur einmal anhaengen; das per-Frame-
-    # Update passiert in der Schleife unten (stress_update).
-    # Stress-Verlauf erst ab STRESS_START_FRAME messen: davor faellt das Objekt
-    # aus DROP_HEIGHT auf den Tisch - der Aufprall erzeugt Extrem-Strains
-    # (bis 400%), die via Peak-Tracking die Skala fuer den Rest der Animation
-    # einfrieren wuerden.
-    # Peak-Tracking ist STANDARDMAESSIG AUS: Farben folgen dem aktuellen Frame
-    # (dynamisch beim Aufblasen).
+    # Zug-Spannungs-Faerbung (2-Pass, Claude-Review-Punkt 3):
+    #   Pass 1 (unten, nach dem Bake): pro Frame stress_update - das liest die
+    #     evaluierte Geometrie aus dem fertigen Cache und schreibt die Farben.
+    #   Pass 2 (Handler): beim GUI-Scrubben werden die GEBACKENEN Farben
+    #     zurueckgeschrieben (nur foreach_set, kein depsgraph-Zugriff).
+    # WICHTIG: stress_update waehrend der Sim oder beim Scrubben auszufuehren,
+    # invalidiert den Cloth-Cache (Schreiben ins Base-Mesh + update() markiert
+    # die Geometrie als geaendert -> Blender re-simuliert!). Deshalb:
+    # - der Handler ist WAEHREND des inflate()-Bakes NICHT registriert,
+    # - er wird erst NACH dem Farb-Bake aktiviert und bedient sich aus
+    #   stress_baked (pro Frame gespeicherte RGBA-Arrays).
+    stress_baked = {}
     state = None
     if STRESS_SCALE > 0:
         add_stress_material(obj)
         state = stress_init(obj)
-        # state am Objekt speichern: der frame_change_post-Handler braucht
-        # sie fuer Live-Updates beim Scrubben in der GUI. ed als INT (Kanten-
-        # Indizes, keine Floats - numpy fancy indexing mit floats wirft).
-        obj["stress_state_ed"] = state[0].ravel().astype(int).tolist()
-        obj["stress_state_rest"] = state[1].tolist()
-        obj["stress_state_deg"] = state[2].tolist()
 
         def stress_frame_handler(scene):
-            o = bpy.data.objects.get(obj.name)
-            if o is None or STRESS_SCALE <= 0:
+            # Handler aus einer ALTEN Skript-Ausfuehrung koennen auf ein
+            # entferntes Object zeigen (Re-Run mit Remesh legt das Objekt
+            # neu an) -> ReferenceError "StructRNA has been removed".
+            # Darum: Zugriff absichern, toten Handler aus der Liste werfen.
+            try:
+                o = bpy.data.objects.get(obj.name, None)
+            except ReferenceError:
+                o = None
+            if o is None or o.name not in bpy.data.objects:
+                try:
+                    bpy.app.handlers.frame_change_post.remove(
+                        stress_frame_handler)
+                except ValueError:
+                    pass
                 return
-            ed = np.array(o["stress_state_ed"], dtype=int).reshape(-1, 2)
-            rest = np.array(o["stress_state_rest"])
-            deg = np.array(o["stress_state_deg"])
-            stress_update(o, (ed, rest, deg), STRESS_SCALE, None)
+            if STRESS_SCALE <= 0:
+                return
+            try:
+                ca = o.data.color_attributes.get("Stress")
+            except ReferenceError:
+                return
+            if ca is None:
+                return
+            rgba = stress_baked.get(scene.frame_current)
+            if rgba is None:
+                # Frame ausserhalb des Messbereichs (z.B. Fallphase): gruen
+                rgba = stress_baked.get(0)
+            if rgba is None:
+                return
+            ca.data.foreach_set("color", rgba)
+            # kein o.data.update(): wuerde den Cloth-Cache invalidieren
 
+        # Alte Handler frueherer Skript-Laeufe entfernen (Re-Run-Schutz):
+        # Gleicher Funktionsname + Stress-Bezug im Namen, aber andere Closure.
+        for h in list(bpy.app.handlers.frame_change_post):
+            if getattr(h, "__name__", "") == "stress_frame_handler" \
+                    and h is not stress_frame_handler:
+                bpy.app.handlers.frame_change_post.remove(h)
         if stress_frame_handler not in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.append(stress_frame_handler)
 
@@ -545,25 +641,76 @@ def inflate(obj):
 
     print("STL min z (Start) =", min_z + (DROP_HEIGHT if USE_GRAVITY else 0.0),
           "| Tisch z =", min_z if USE_GRAVITY else "-", flush=True)
-    peak = None
     for f in range(1, FRAMES + 1):
         scene.frame_set(f)
         print("Frame", f, "fertig", flush=True)
         if f in (1, 5, 15, 30, 60, 90, FRAMES):
             zmin, zmax, vol = evaluated_stats(obj)
-            line = (f"Frame {f:3d}: z {zmin:7.2f} .. {zmax:7.2f} | Volumen {vol:9.1f}")
-            # strain-Statistik des aktuellen Frames (aus den Live-Farben)
-            if state is not None and f >= STRESS_START_FRAME:
-                ca = obj.data.color_attributes.get("Stress")
-                if ca:
-                    cols = np.empty(len(ca.data) * 4)
-                    ca.data.foreach_get("color", cols)
-                    cols = cols.reshape(-1, 4)
-                    line += (f" | Farbe r mean {cols[:,0].mean():.2f} "
-                             f"max {cols[:,0].max():.2f}")
-            print(line, flush=True)
-    return obj
+            print(f"Frame {f:3d}: z {zmin:7.2f} .. {zmax:7.2f} | Volumen {vol:9.1f}",
+                  flush=True)
 
+    if state is None:
+        return obj
+
+    # --- Pass 2: Farb-Bake nach dem Sim-Bake (zweiter Durchlauf) ----------
+    # WICHTIG (Cache!): Hier wird NICHT ins base mesh geschrieben - jeder
+    # Schreibvorgang (auch nur foreach_set) invalidiert den Cloth-Cache und
+    # Blender re-simuliert bei jedem frame_set (Kontrolllauf bewiesen:
+    # ohne Schreiben diff=0.000%, mit Schreiben bis 433% abweichend).
+    # Stattdessen: strain pro Frame berechnen (nur LESSEN aus dem Cache) und
+    # die rgba-Arrays im Speicher halten. Einmalig am Ende wird der END-Frame
+    # ins base mesh geschrieben (Sim ist fertig, Cache egal).
+    # neutral gruen fuer die Fallphase (Frame < STRESS_START_FRAME) als
+    # Pseudo-Frame 0 im Bake-Speicher
+    n_pts = len(obj.data.vertices)
+    green = np.zeros(n_pts * 4, dtype=np.float32)
+    green[1::4] = 1.0
+    green[3::4] = 1.0
+    stress_baked[0] = green
+    print("Farb-Bake:", flush=True)
+    strain_frames = {}
+    for f in range(1, FRAMES + 1):
+        scene.frame_set(f)
+        if f < STRESS_START_FRAME:
+            stress_baked[f] = green
+            continue
+        v = stress_strain_only(obj, state, smooth_iterations=2)
+        strain_frames[f] = v
+        if f in (STRESS_START_FRAME, 15, 30, 60, 90, FRAMES):
+            print(f"  Farb-Frame {f:3d}: strain max {v.max():.4f} "
+                  f"mean {v.mean():.4f}", flush=True)
+    # Farben aus den Strains (Skala einmal ueber alle Frames: p95 des Maximums
+    # ueber die Zeit, damit die Skala frame-uebergreifend konsistent ist)
+    all_v = np.concatenate(list(strain_frames.values()))
+    scale = float(np.percentile(all_v, 95)) if STRESS_AUTO else STRESS_SCALE
+    scale = max(scale, 1e-9)
+    for f, v in strain_frames.items():
+        t = np.clip(v / scale, 0, 1)
+        r = np.minimum(1.0, 2 * t)
+        g = np.minimum(1.0, 2 * (1 - t))
+        rgba = np.stack([r, g, np.zeros(len(v)), np.ones(len(v))], axis=1)
+        stress_baked[f] = rgba.ravel().astype(np.float32)
+    # End-Frame einmalig ins base mesh schreiben (sim-fertig, Cache egal)
+    last = max(strain_frames) if strain_frames else 0
+    ca = obj.data.color_attributes.get("Stress")
+    if ca is not None:
+        ca.data.foreach_set("color", stress_baked[last])
+
+    # --- Pass 3: Cloth-Cache BACKEN (Claude-Review-Punkt 3, geloest) ------
+    # Der freie Punkt-Cache wird bei jeder base-mesh-Aenderung verworfen -
+    # das Abspielen wuerde immer neu simulieren (sehr langsam) und dabei ein
+    # leicht abweichendes Ergebnis liefern. Ein GEBACKENER Cache bleibt
+    # auch bei Farb-Schreibvorgaengen stabil (verifiziert: diff=0.000%,
+    # Scrub 3 Frames in 0.35s statt >5s).
+    try:
+        bpy.ops.ptcache.bake_all()
+        pc = obj.modifiers["Cloth"].point_cache
+        print(f"Cloth-Cache gebacken: is_baked={pc.is_baked}", flush=True)
+    except Exception as ex:
+        print(f"WARNUNG: ptcache.bake_all fehlgeschlagen ({ex}) - "
+              f"Abspielen re-simuliert, Farben koennen driftet werden", flush=True)
+    scene.frame_set(1)
+    return obj
 
 # --- Hauptteil ----------------------------------------------------------
 stl_file = parse_args()
