@@ -1,0 +1,4 @@
+__pycache__/
+# large results, rebuilt by airwear.py
+out/*.blend*
+out/*.mp4

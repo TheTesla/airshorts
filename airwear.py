@@ -1,0 +1,698 @@
+"""Inflatable clothes with a dot-weld pattern, straight from implicit fields.
+
+xyzcadrs field -> Blender mesh -> cloth inflation around a body -> video.
+No STL in between. Units: 1 Blender unit = 1 cm.
+
+    pip install bpy xyzcadrs numba scipy
+    python airwear.py shorts --out wear.mp4 --blend wear.blend
+    python airwear.py --help
+
+Garments: shorts (dimensions of airshorts_frei_auf_tisch_lite_2.py), trousers,
+tshirt, pullover, suit. The sewing pattern comes from airwear_pattern.py.
+
+The solid described by `chamber_field` is the AIR between the two foils; its
+surface is the foil. The half thickness of that air layer drops to zero
+
+  * at every opening of the garment (seam), and
+  * at every dot weld.
+
+So a weld is part of the implicit surface: inner and outer foil meet there.
+"""
+
+import argparse
+import math
+import sys
+import time
+from dataclasses import dataclass
+
+import bpy    # must come before bmesh when bpy is a pip module
+import bmesh
+import numpy as np
+from numba import njit
+
+import xyzcadrs
+import xyzcadrs.blender as xbl
+
+THICK = 2.0                 # air layer before inflation (needs >= ~2 * res)
+EDGE = 1.0                  # width over which the layer closes at a weld
+WELD_R = 1.2                # radius of a dot weld
+WELD_PITCH = 8.3            # distance between neighbouring welds
+WELD_RIM = 5.0              # keep-out distance to the openings
+BOUNDS = 140.0              # half size of the search volume
+
+# --------------------------------------------------------------------------
+# Body and garments: bones with radii, combined to a smooth signed distance
+# --------------------------------------------------------------------------
+
+TORSO, LEG_L, LEG_R, ARM_L, ARM_R = range(5)
+ANY = -1
+PIVOT = np.array([0.0, 0.0, 45.0])                       # legs meet here, 30 deg
+SHOULDER = np.array([0.0, 17.0, 53.0])
+MIRROR = np.array([1.0, -1.0, 1.0])
+LEG_DIR = np.array([0.0, math.sin(math.radians(15)), -math.cos(math.radians(15))])
+ARM_DIR = np.array([0.0, math.cos(math.radians(35)), -math.sin(math.radians(35))])
+
+
+def _limb(left, start, direction, stations):
+    """Bones of a limb and its mirror image; stations = [(distance, radius)]."""
+    rows = []
+    for (s0, r0), (s1, r1) in zip(stations, stations[1:]):
+        a, b = start + s0 * direction, start + s1 * direction
+        rows.append((*a, *b, r0, r1, left))
+        rows.append((*(a * MIRROR), *(b * MIRROR), r0, r1, left + 1))
+    return rows
+
+
+BODY = np.array(
+    _limb(LEG_L, PIVOT, LEG_DIR, [(27, 13), (85, 10.5), (134, 7)])
+    + _limb(ARM_L, SHOULDER, ARM_DIR, [(0, 6.5), (28, 5), (56, 4)])
+    + [(0, 6.5, 18, 0, 8, 49, 11.5, 11.5, TORSO),
+       (0, -6.5, 18, 0, -8, 49, 11.5, 11.5, TORSO),
+       (0, 0, 55, 0, 0, 78, 6, 6, TORSO),
+       (0, 0, 86, 0, 0, 89, 9.5, 9.5, TORSO)])
+AIRSHORTS = np.array(_limb(LEG_L, PIVOT, LEG_DIR, [(-10, 15), (110, 15)]))
+
+
+@dataclass
+class Garment:
+    bones: np.ndarray       # shape the garment follows
+    ease: float             # inner foil sits this far outside of it
+    cuts: np.ndarray        # openings: rows (limb, normal, c), keeps n.p < c
+
+
+def _opening(limb, start, direction, length):
+    rows = []
+    for k, m in ((0, np.ones(3)), (1, MIRROR)):
+        n = direction * m
+        rows.append((limb + k, *n, n @ (start * m) + length))
+    return rows
+
+
+def _legs(length):
+    return _opening(LEG_L, PIVOT, LEG_DIR, length)
+
+
+def _sleeves(length):
+    return _opening(ARM_L, SHOULDER, ARM_DIR, length)
+
+
+def _above(z):
+    return [(ANY, 0, 0, -1, -z)]
+
+
+def _below(z):
+    return [(ANY, 0, 0, 1, z)]
+
+
+COLLAR = _below(69.0)
+NO_ARMS = [(ARM_L, 0, 0, 0, -1), (ARM_R, 0, 0, 0, -1)]
+GARMENTS = {
+    "shorts": Garment(AIRSHORTS, 0.0, np.array(_below(20.0) + _legs(90.0))),
+    "trousers": Garment(BODY, 2.0, np.array(_below(24.0) + _legs(126.0) + NO_ARMS)),
+    "tshirt": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(24.0))),
+    "pullover": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(49.0))),
+    "suit": Garment(BODY, 2.0, np.array(COLLAR + _legs(126.0) + _sleeves(49.0))),
+}
+
+
+@njit
+def _smin(a, b, k):
+    h = max(k - abs(a - b), 0.0) / k
+    return min(a, b) - h * h * k * 0.25
+
+
+@njit
+def distance(x, y, z, bones):
+    """Signed distance to the smoothly joined limbs, and the nearest limb."""
+    d0 = d1 = d2 = d3 = d4 = 1e3
+    for i in range(bones.shape[0]):
+        ax, ay, az, bx, by, bz, ra, rb, limb = bones[i]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        t = ((x - ax) * ux + (y - ay) * uy + (z - az) * uz) / (ux * ux + uy * uy + uz * uz)
+        t = min(max(t, 0.0), 1.0)
+        d = math.sqrt((x - ax - t * ux) ** 2 + (y - ay - t * uy) ** 2
+                      + (z - az - t * uz) ** 2) - ra - t * (rb - ra)
+        if limb == 0:
+            d0 = _smin(d0, d, 6.0)
+        elif limb == 1:
+            d1 = min(d1, d)
+        elif limb == 2:
+            d2 = min(d2, d)
+        elif limb == 3:
+            d3 = min(d3, d)
+        else:
+            d4 = min(d4, d)
+    near = min(d0, d1, d2, d3, d4)
+    limb = 0 if near == d0 else 1 if near == d1 else 2 if near == d2 else 3 if near == d3 else 4
+    legs, arms = _smin(d1, d2, 4.0), _smin(d3, d4, 4.0)
+    return _smin(_smin(d0, legs, 5.0), arms, 6.0), limb
+
+
+@njit
+def to_opening(x, y, z, limb, cuts):
+    """Distance to the nearest opening of this limb (negative = cut away)."""
+    s = 1e3
+    for i in range(cuts.shape[0]):
+        if cuts[i, 0] == -1 or cuts[i, 0] == limb:
+            s = min(s, cuts[i, 4] - cuts[i, 1] * x - cuts[i, 2] * y - cuts[i, 3] * z)
+    return s
+
+
+@njit
+def surface_normal(x, y, z, bones):
+    e = 1e-4
+    d = distance(x, y, z, bones)[0]
+    n = np.array([distance(x + e, y, z, bones)[0] - d,
+                  distance(x, y + e, z, bones)[0] - d,
+                  distance(x, y, z + e, bones)[0] - d])
+    return n / np.sqrt((n * n).sum())
+
+
+def body_field():
+    bones = BODY
+
+    @njit
+    def field(p):
+        return 1 if distance(p[0], p[1], p[2], bones)[0] < 0.0 else 0
+
+    return field
+
+
+def solid_field(g):
+    """Garment filled up to the middle between the foils (for the pattern)."""
+    bones, cuts, mid = g.bones, g.cuts, g.ease + THICK / 2
+
+    @njit
+    def field(p):
+        x, y, z = p[:3]
+        d, limb = distance(x, y, z, bones)
+        return 1 if d < mid and to_opening(x, y, z, limb, cuts) > 0.0 else 0
+
+    return field
+
+
+def chamber_field(g, welds):
+    """The air between the foils."""
+    bones, cuts, mid = g.bones, g.cuts, g.ease + THICK / 2
+    welds = np.ascontiguousarray(welds)
+
+    @njit
+    def field(p):
+        x, y, z = p[:3]
+        d, limb = distance(x, y, z, bones)
+        d -= mid
+        if abs(d) >= THICK / 2:
+            return 0
+        # distance to the nearest closed edge: openings ...
+        s = to_opening(x, y, z, limb, cuts)
+        # ... and dot welds, measured along the surface
+        for i in range(welds.shape[0]):
+            dx, dy, dz = x - welds[i, 0], y - welds[i, 1], z - welds[i, 2]
+            r2 = dx * dx + dy * dy + dz * dz - d * d
+            s = min(s, math.sqrt(max(r2, 0.0)) - WELD_R)
+        if s <= 0.0:
+            return 0
+        u = 1.0 - min(s / EDGE, 1.0)
+        return 1 if abs(d) < THICK / 2 * math.sqrt(1.0 - u * u) else 0
+
+    return field
+
+
+# --------------------------------------------------------------------------
+# Dot welds
+# --------------------------------------------------------------------------
+
+def middle_surface(g, res=1.5):
+    """Open mesh between the foils: (vertices, triangles)."""
+    m = xyzcadrs.render(solid_field(g), res, min_val=-BOUNDS, max_val=BOUNDS)
+    v = np.array(m["vertices"])
+    tris = np.array([(p[0], p[k], p[k + 1]) for p in m["polygons"]
+                     for k in range(1, len(p) - 1)])
+    mid = g.ease + THICK / 2
+    off = np.array([mid - distance(*c, g.bones)[0] for c in v[tris].mean(axis=1)])
+    rim = np.array([to_opening(*c, distance(*c, g.bones)[1], g.cuts)
+                    for c in v[tris].mean(axis=1)])
+    tris = tris[(off < 0.12 * res) | (rim > 0.7 * res)]    # drop the lids
+    used, tris = np.unique(tris, return_inverse=True)
+    return v[used], tris.reshape(-1, 3)
+
+
+def weld_centers(g):
+    """Staggered rows of welds around every limb, gaps at the joints filled."""
+    mid = g.ease + THICK / 2
+    limbs = [(TORSO, np.array([0, 0, 6.0]), np.array([0, 0, 1.0]), 64)]
+    if g.bones is AIRSHORTS:
+        limbs = []
+    limbs += [(LEG_L, PIVOT + 20 * LEG_DIR, LEG_DIR, 112),
+              (ARM_L, SHOULDER, ARM_DIR, 56)]
+    row_pitch = WELD_PITCH * math.sqrt(3) / 2
+    raw = []
+
+    def onto_surface(p):
+        for _ in range(8):
+            p = p + (mid - distance(*p, g.bones)[0]) * surface_normal(*p, g.bones)
+        return p
+
+    def usable(p, limb):
+        _, owner = distance(*p, g.bones)
+        if (limb is not None and owner != limb) or \
+                to_opening(*p, owner, g.cuts) < WELD_RIM:
+            return False
+        # a flat disc needs a fairly flat place: not in the crotch or armpit
+        n = surface_normal(*p, g.bones)
+        u = np.cross(n, [0.3, 0.5, 0.8])
+        u /= np.linalg.norm(u)
+        v = np.cross(n, u)
+        return all(n @ surface_normal(*(p + 3 * d), g.bones) > 0.87
+                   for d in (u, v, -u, -v, .7 * (u + v), .7 * (u - v),
+                             .7 * (v - u), -.7 * (u + v)))
+
+    for limb, start, axis, length in limbs:
+        e1 = np.array([1.0, 0, 0])
+        e2 = np.cross(axis, e1)
+        phi = np.linspace(0, 2 * np.pi, 181)
+        columns = None
+        for row in range(int(length / row_pitch) + 1):
+            c = start + axis * row * row_pitch
+            ring = []
+            for a in phi:                              # ray from the bone
+                u, r = math.cos(a) * e1 + math.sin(a) * e2, 0.0
+                for _ in range(60):
+                    step = mid - distance(*(c + r * u), g.bones)[0]
+                    r += step
+                    if abs(step) < 1e-3 or r > 40:
+                        break
+                ring.append(c + r * u)
+            ring = np.array(ring)
+            arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(ring, axis=0), axis=1))]
+            want = arc[-1] / WELD_PITCH
+            if columns is None or abs(want - columns) > 1.0:
+                columns = max(4, round(want))
+            for k in range(columns):
+                t = (k + 0.5 * (row % 2)) / columns * arc[-1]
+                p = np.array([np.interp(t, arc, ring[:, j]) for j in range(3)])
+                p = onto_surface(p)
+                if usable(p, limb) and (limb == TORSO or p[1] > 0.45 * WELD_PITCH):
+                    raw.append(p)
+                    if limb != TORSO:
+                        raw.append(p * MIRROR)
+
+    welds = []
+    for p in raw:                                      # first come, first served
+        if all(np.linalg.norm(p - q) > 0.8 * WELD_PITCH for q in welds):
+            welds.append(p)
+    # largest remaining gaps, symmetric
+    v, _ = middle_surface(g, 2.0)
+    v = v[[c[1] >= 0 and usable(c, None) for c in v]]
+    gap = np.min(np.linalg.norm(v[:, None] - np.array(welds)[None], axis=2), axis=1)
+    while gap.max() > 0.95 * WELD_PITCH:
+        p = v[gap.argmax()].copy()
+        centred = p[1] < 0.45 * WELD_PITCH
+        p = onto_surface(p * [1, not centred, 1])
+        p[1] *= not centred
+        gap[gap.argmax()] = 0                          # this spot is done
+        if not usable(p, None) or \
+                min(np.linalg.norm(p - q) for q in welds) < 0.7 * WELD_PITCH:
+            continue
+        for q in ([p] if centred else [p, p * MIRROR]):
+            welds.append(q)
+            gap = np.minimum(gap, np.linalg.norm(v - q, axis=1))
+    return np.array(welds)
+
+
+# --------------------------------------------------------------------------
+# Mesh
+# --------------------------------------------------------------------------
+
+def collapse_short(bm, limit):
+    """Remove the very short edges marching cubes leaves behind (cloth springs
+    and flattening dislike them) without changing the topology."""
+    for _ in range(6):
+        used, short = set(), []
+        for e in sorted(bm.edges, key=lambda e: e.calc_length()):
+            if e.calc_length() > limit:
+                break
+            a, b = e.verts
+            ring = {o for v in (a, b) for k in v.link_edges for o in k.verts}
+            if used & ring:
+                continue
+            na = {k.other_vert(a) for k in a.link_edges}
+            nb = {k.other_vert(b) for k in b.link_edges}
+            if len(na & nb) != len(e.link_faces) or \
+                    (a.is_boundary and b.is_boundary and not e.is_boundary):
+                continue                   # would change the topology
+            used |= ring
+            short.append(e)
+        if not short:
+            break
+        bmesh.ops.collapse(bm, edges=short)
+
+
+def clean(obj, res, genus):
+    """Close one-cell holes of the raster mesh, remove slivers, triangulate.
+
+    Returns the mean edge length, or None if the result is not a closed surface of the expected genus: a
+    missing or extra hole would be a missing weld or a leak between them.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    open_edges = [e for e in bm.edges if not e.is_manifold]
+    bmesh.ops.holes_fill(bm, edges=open_edges)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    collapse_short(bm, 0.45 * res)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bad = sum(not e.is_manifold for e in bm.edges)
+    found = 1 - (len(bm.verts) - len(bm.edges) + len(bm.faces)) / 2
+    volume = bm.calc_volume(signed=True)
+    lengths = np.array([e.calc_length() for e in bm.edges])
+    area = sum(f.calc_area() for f in bm.faces)
+    bm.to_mesh(obj.data)
+    bm.free()
+    print(f"mesh: {len(obj.data.vertices)} verts, {len(open_edges)} open edges "
+          f"closed, non-manifold {bad}, genus {found:g} (expected {genus}), "
+          f"air {volume:.0f} cm3, foil {area:.0f} cm2, "
+          f"edges {lengths.min():.2f}..{lengths.max():.2f} cm")
+    if bad or found != genus or volume <= 0:
+        return None
+    return float(lengths.mean())
+
+
+def add_weld_discs(obj, welds, g):
+    """Span every weld hole with a disc of foil (material slot 1).
+
+    Both sides of a disc are open to the atmosphere. Neighbouring triangles
+    get opposite winding, so the cloth pressure on a disc cancels.
+    """
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    co = np.array([v.co[:] for v in bm.verts])
+    for c in welds:
+        n = surface_normal(*c, g.bones)
+        u = np.cross(n, [0.3, 0.5, 0.8])
+        u /= np.linalg.norm(u)
+        w = np.cross(n, u)
+        near = np.nonzero(np.linalg.norm(co - c, axis=1) < WELD_R + 1.5)[0]
+        q = co[near] - c
+        radius = np.hypot(q @ u, q @ w) + 0.3 * abs(q @ n)
+        sector = ((np.arctan2(q @ w, q @ u) / (2 * np.pi) + 0.5) * 8).astype(int) % 8
+        ring = [near[sector == k][np.argmin(radius[sector == k])]
+                for k in range(8) if (sector == k).any()]
+        if len(ring) % 2:
+            ring.pop()
+        mid = bm.verts.new(co[ring].mean(axis=0))
+        bm.verts.ensure_lookup_table()
+        for k, i in enumerate(ring):
+            tri = [mid, bm.verts[i], bm.verts[ring[(k + 1) % len(ring)]]]
+            f = bm.faces.new(tri if k % 2 else tri[::-1])
+            f.material_index = 1
+    bm.to_mesh(obj.data)
+    bm.free()
+
+
+# --------------------------------------------------------------------------
+# Inflation
+# --------------------------------------------------------------------------
+
+def add_cloth(obj, edge, cfg):
+    """Cloth with foil properties per area, converted to springs and vertices.
+
+    Blender gives every spring the same stiffness and every vertex the same
+    mass, whatever the mesh. Without the conversion a finer mesh is a stiffer
+    and heavier foil. Only the ratio modulus / pressure matters for the final
+    shape: 200 cm corresponds to e.g. 6 N/mm foil (0.2 mm at 30 MPa) at 3 kPa.
+    """
+    cloth = obj.modifiers.new("Cloth", 'CLOTH')
+    s = cloth.settings
+    s.quality = cfg.quality
+    s.mass = 0.1 * edge ** 2
+    s.air_damping = 2.0
+    s.tension_stiffness = s.compression_stiffness = cfg.modulus * edge
+    s.shear_stiffness = 0.4 * cfg.modulus * edge
+    s.bending_stiffness = 0.05
+    s.tension_damping = s.compression_damping = s.shear_damping = 5.0
+    s.bending_damping = 0.5
+    s.effector_weights.gravity = 0.02       # foil weight ~ 2 % of the pressure
+    s.use_pressure = True
+    c = cloth.collision_settings
+    c.use_collision = True
+    c.distance_min = 0.25
+    c.collision_quality = 3
+    c.friction = 5.0
+    c.use_self_collision = True
+    c.self_distance_min = 0.1
+    c.self_friction = 1.0
+
+    path = 'modifiers["Cloth"].settings.uniform_pressure_force'
+    edit = bpy.context.preferences.edit
+    old, edit.keyframe_new_interpolation_type = \
+        edit.keyframe_new_interpolation_type, 'LINEAR'
+    for frame, value in ((5, 0.0), (cfg.ramp, cfg.pressure)):
+        s.uniform_pressure_force = value
+        obj.keyframe_insert(path, frame=frame)
+    edit.keyframe_new_interpolation_type = old
+    cloth.point_cache.frame_start = 1
+    cloth.point_cache.frame_end = cfg.frames
+
+
+def positions(obj):
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    co = np.empty(len(ev.data.vertices) * 3)
+    ev.data.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def measure(obj, body_obj, foil_tris, inner, frames):
+    """Print air volume, foil strain and contact with the body."""
+    from mathutils.bvhtree import BVHTree
+    bvh = BVHTree.FromObject(body_obj, bpy.context.evaluated_depsgraph_get())
+    ed = np.array([e.vertices[:] for e in obj.data.edges])
+    rest_co = np.array([v.co[:] for v in obj.data.vertices])
+    rest = np.linalg.norm(rest_co[ed[:, 0]] - rest_co[ed[:, 1]], axis=1)
+    rows = []
+    for f in frames:
+        bpy.context.scene.frame_set(f)
+        co = positions(obj)
+        a, b, c = (co[foil_tris[:, k]] for k in range(3))
+        volume = np.einsum("ij,ij->", a, np.cross(b, c)) / 6
+        strain = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1) / rest - 1
+        gap, inside = [], 0
+        for v in co[inner]:
+            hit, normal, _, dist = bvh.find_nearest(v)
+            gap.append(dist)
+            inside += (v - np.array(hit)) @ np.array(normal) < -0.05
+        gap = np.array(gap)
+        rows.append((f, volume, np.median(strain), np.percentile(strain, 95),
+                     (gap < 0.6).mean(), inside))
+        print("frame {:3d}: air {:6.0f} cm3 | strain median {:+.1%} p95 {:+.1%}"
+              " | inner foil touching body {:.0%} | vertices inside body {}"
+              .format(*rows[-1]))
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Picture
+# --------------------------------------------------------------------------
+
+def material(name, color, cut_color, roughness, coat=0.0):
+    """Glossy material that disappears in front of the plane x = cut; what
+    then shows its back side gets `cut_color`."""
+    m = bpy.data.materials.new(name)
+    nt = m.node_tree
+    n, link = nt.nodes, nt.links.new
+    front = next(k for k in n if k.type == 'BSDF_PRINCIPLED')
+    out = next(k for k in n if k.type == 'OUTPUT_MATERIAL')
+    front.inputs["Roughness"].default_value = roughness
+    front.inputs["Coat Weight"].default_value = coat
+    geo = n.new("ShaderNodeNewGeometry")
+    mix = n.new("ShaderNodeMix")
+    mix.data_type = 'RGBA'
+    mix.inputs["A"].default_value = (*color, 1)
+    mix.inputs["B"].default_value = (*cut_color, 1)
+    link(geo.outputs["Backfacing"], mix.inputs["Factor"])
+    link(next(o for o in mix.outputs if o.type == 'RGBA'), front.inputs["Base Color"])
+    sep = n.new("ShaderNodeSeparateXYZ")
+    link(geo.outputs["Position"], sep.inputs[0])
+    cut = n.new("ShaderNodeMath")
+    cut.operation = 'GREATER_THAN'
+    cut.name = "Cut"
+    link(sep.outputs["X"], cut.inputs[0])
+    cut.inputs[1].default_value = 100.0
+    clear = n.new("ShaderNodeBsdfTransparent")
+    pick = n.new("ShaderNodeMixShader")
+    link(cut.outputs[0], pick.inputs[0])
+    link(front.outputs[0], pick.inputs[1])
+    link(clear.outputs[0], pick.inputs[2])
+    link(pick.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def setup_picture(cfg, mats, low, high):
+    scene = bpy.context.scene
+    total = cfg.frames + 110                  # inflate, orbit, section view
+    mid = (low[2] + high[2]) / 2
+    dist = max(3.3 * (high[2] - low[2]), 2.0 * (high[1] - low[1]))
+    k = dist / 220                            # studio grows with the garment
+    scene.frame_start, scene.frame_end = 1, total
+
+    def track(obj):
+        t = obj.constraints.new('TRACK_TO')
+        t.target = target
+        t.track_axis, t.up_axis = 'TRACK_NEGATIVE_Z', 'UP_Y'
+
+    target = bpy.data.objects.new("Target", None)
+    target.location = (0, 0, mid)
+    scene.collection.objects.link(target)
+    for name, loc, power, size in (("Key", (150, -120, 130), 6.0e5, 90),
+                                   ("Fill", (120, 170, 20), 2.0e5, 120),
+                                   ("Rim", (-170, 60, 120), 5.0e5, 60)):
+        light = bpy.data.lights.new(name, 'AREA')
+        light.energy, light.size = power * k * k, size * k
+        o = bpy.data.objects.new(name, light)
+        o.location = [k * c for c in loc]
+        o.location.z += mid
+        scene.collection.objects.link(o)
+        track(o)
+    world = bpy.data.worlds.new("World")
+    world.node_tree.nodes["Background"].inputs[0].default_value = (.75, .8, .88, 1)
+    world.node_tree.nodes["Background"].inputs[1].default_value = 0.45
+    scene.world = world
+
+    cam = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+    cam.data.lens = 50
+    cam.data.clip_end = 2000
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    track(cam)
+    # azimuth over time: hold - full orbit - front view with moving cut plane
+    a0, a1 = cfg.frames, cfg.frames + 62
+    for f in range(1, total + 1):
+        t = min(max((f - a0) / (a1 - a0), 0), 1)
+        az = math.radians(-35 + 395 * (3 * t * t - 2 * t ** 3))
+        cam.location = (dist * math.cos(az), dist * math.sin(az), mid + 0.15 * dist)
+        cam.keyframe_insert("location", frame=f)
+    for m in mats:
+        cut = m.node_tree.nodes["Cut"].inputs[1]
+        for f, v in ((a1 + 2, 32.0), (a1 + 28, 0.0)):
+            cut.default_value = v
+            cut.keyframe_insert("default_value", frame=f)
+
+    r = scene.render
+    r.engine = 'CYCLES'
+    scene.cycles.samples = cfg.samples
+    scene.cycles.use_denoising = True
+    scene.cycles.denoising_prefilter = 'FAST'
+    scene.cycles.max_bounces = 3
+    scene.cycles.transparent_max_bounces = 16
+    r.use_persistent_data = True
+    r.resolution_x, r.resolution_y = 1280, 720
+    r.fps = 25
+    scene.view_settings.view_transform = 'AgX'
+
+
+def write_video(path):
+    r = bpy.context.scene.render
+    r.image_settings.media_type = 'VIDEO'
+    r.image_settings.file_format = 'FFMPEG'
+    r.ffmpeg.format = 'MPEG4'
+    r.ffmpeg.codec = 'H264'
+    r.ffmpeg.constant_rate_factor = 'HIGH'
+    r.filepath = path
+    r.use_file_extension = False
+    bpy.ops.render.render(animation=True)
+
+
+# --------------------------------------------------------------------------
+
+def script_args():
+    """Arguments of this script, also when started by the Blender program."""
+    if "--" in sys.argv:
+        return sys.argv[sys.argv.index("--") + 1:]
+    return [] if bpy.app.binary_path else sys.argv[1:]
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("garment", choices=list(GARMENTS))
+    p.add_argument("--res", type=float, default=1.0, help="raster size in cm")
+    p.add_argument("--frames", type=int, default=80, help="simulated frames")
+    p.add_argument("--ramp", type=int, default=55, help="full pressure from here")
+    p.add_argument("--pressure", type=float, default=1.0)
+    p.add_argument("--modulus", type=float, default=200.0,
+                   help="foil modulus per unit pressure, in cm")
+    p.add_argument("--quality", type=int, default=8, help="solver steps/frame")
+    p.add_argument("--no-welds", action="store_true", help="for comparison")
+    p.add_argument("--samples", type=int, default=10)
+    p.add_argument("--blend", help="save the baked scene here")
+    p.add_argument("--out", help="render the video to this .mp4")
+    cfg = p.parse_args(script_args())
+    if not 5 < cfg.ramp <= cfg.frames:
+        p.error("--ramp must be in 6..--frames")
+    return cfg
+
+
+def main():
+    cfg = parse_args()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, cfg.frames
+
+    g = GARMENTS[cfg.garment]
+    openings = {"shorts": 3, "trousers": 3, "suit": 5}.get(cfg.garment, 4)
+    welds = weld_centers(g)
+    if cfg.no_welds:
+        welds = welds[:0]
+    print(f"{len(welds)} dot welds")
+    # Two foils joined along b openings have genus b - 1, plus one per weld.
+    # An unlucky raster position can break a thin spot, so try a few.
+    for res in cfg.res * np.array([1.0, 0.97, 1.03, 0.94, 0.91]):
+        wear = xbl.render_to_blender(chamber_field(g, welds), float(res),
+                                     name=cfg.garment, min_val=-BOUNDS, max_val=BOUNDS)[0]
+        edge = clean(wear, res, openings - 1 + len(welds))
+        if edge:
+            break
+        bpy.data.objects.remove(wear)
+    else:
+        raise RuntimeError("no closed chamber of the expected genus found")
+    foil_tris = np.array([p.vertices[:] for p in wear.data.polygons])
+    rest = np.array([v.co[:] for v in wear.data.vertices])
+    inner = np.nonzero([distance(*c, g.bones)[0] < g.ease + 0.2 * THICK for c in rest])[0]
+    add_weld_discs(wear, welds, g)
+
+    dummy = xbl.render_to_blender(body_field(), 1.5, name="Body",
+                                  min_val=-BOUNDS, max_val=BOUNDS)[0]
+    dummy.modifiers.new("Collision", 'COLLISION')
+    dummy.collision.thickness_outer = 0.2
+    dummy.collision.cloth_friction = 5.0
+
+    mats = [material("Foil", (.02, .16, .55), (.95, .35, .03), .28, .5),
+            material("Weld", (.01, .07, .28), (.01, .07, .28), .4),
+            material("Dummy", (.62, .56, .48), (.30, .27, .24), .7)]
+    for obj, slots in ((wear, mats[:2]), (dummy, mats[2:])):
+        obj.data.materials.clear()
+        for m in slots:
+            obj.data.materials.append(m)
+        obj.data.polygons.foreach_set("use_smooth", [True] * len(obj.data.polygons))
+    disc = np.arange(len(wear.data.polygons)) >= len(foil_tris)
+    wear.data.polygons.foreach_set("material_index", disc.astype(np.int32))
+    wear.data.polygons.foreach_set("use_smooth", ~disc)
+
+    add_cloth(wear, edge, cfg)
+    t0 = time.perf_counter()
+    with bpy.context.temp_override(scene=scene, object=wear, active_object=wear):
+        bpy.ops.ptcache.bake_all(bake=True)
+    if not wear.modifiers["Cloth"].point_cache.is_baked:
+        raise RuntimeError("cloth bake failed")
+    print(f"baked in {time.perf_counter() - t0:.0f} s")
+    n = cfg.frames
+    measure(wear, dummy, foil_tris, inner, sorted({1, n // 4, n // 2, 3 * n // 4, n - 5, n}))
+
+    setup_picture(cfg, mats, rest.min(axis=0), rest.max(axis=0))
+    if cfg.blend:
+        bpy.ops.wm.save_as_mainfile(filepath=cfg.blend, compress=True)
+    if cfg.out:
+        write_video(cfg.out)
+
+
+if __name__ == "__main__":
+    main()
