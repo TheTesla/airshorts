@@ -28,7 +28,7 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.spatial import cKDTree
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 
 import airwear as aw
 
@@ -127,7 +127,8 @@ def is_disc(t):
 
 def design_surface(g, res):
     """Trimmed middle surface with clean triangles."""
-    cuts = g.cuts.copy()
+    trimmed = g.cuts[g.cuts[:, 0] != aw.CLOSURE]    # the plackets are foil, too
+    cuts = trimmed.copy()
     cuts[np.abs(cuts[:, 1:4]).sum(axis=1) > 0, 4] += 4.0     # mesh past the openings
     v, t = aw.middle_surface(replace(g, cuts=cuts), res)
     bm = bmesh.new()
@@ -144,7 +145,7 @@ def design_surface(g, res):
     bm.free()
 
     def trim(p):
-        return aw.to_opening(*p, aw.distance(*p, g.bones)[1], g.cuts)
+        return aw.to_opening(*p, aw.distance(*p, g.bones)[1], trimmed)
 
     v, t, keep = slice_mesh(v, t, trim)
     t = t[keep]
@@ -306,9 +307,10 @@ def make_panels(v, t, g, tol):
         return uv, quality(pv, pt, uv)
 
     todo = [(p, *flat(v, p)) for p in split(t, side)]
+    needs_centre = (g.cuts[:, 0] == aw.CLOSURE).any()     # opens along the centre
     while True:
         worst = max(range(len(todo)), key=lambda i: todo[i][2]["p95"])
-        if todo[worst][2]["p95"] <= tol:
+        if todo[worst][2]["p95"] <= tol and (not needs_centre or "centre" in used):
             break
         # Cut the whole garment, so that seams meet and the sides stay equal.
         options = []
@@ -323,10 +325,14 @@ def make_panels(v, t, g, tol):
             options.append((score, name))
             print(f"    seam '{name}' would give p95 {score:.1%} "
                   f"instead of {todo[worst][2]['p95']:.1%}")
-        if not options or min(options)[0] > 0.9 * todo[worst][2]["p95"]:
+        helps = options and min(options)[0] <= 0.9 * todo[worst][2]["p95"]
+        if helps and todo[worst][2]["p95"] > tol:
+            name = min(options)[1]
+        elif needs_centre and "centre" not in used:
+            name = "centre"
+        else:
             print("    no further candidate seam helps")
             break
-        name = min(options)[1]
         used.append(name)
         label = np.concatenate([np.full(len(p[0]), i) for i, p in enumerate(todo)])
         allt = np.concatenate([p[0] for p in todo])
@@ -408,6 +414,8 @@ class Panel:
         self.loop = boundary_loops(self.t)[0]
         self.poly = Polygon(self.uv[self.loop])
         self.notches, self.welds = [], []          # (point, label), points
+        self.placket = self.tape = None            # polygons
+        self.seal, self.tape_text = None, ""       # end of the air chambers
 
     def path(self, ids):
         return self.uv[[self.local[int(i)] for i in ids]]
@@ -419,6 +427,24 @@ def panel_name(points, g):
     limbs = [aw.distance(*p, g.bones)[1] for p in points]
     limb = "sleeve" if np.mean(np.array(limbs) >= aw.ARM_L) > 0.5 else "body"
     return f"{'front' if c[0] > 0 else 'back'} {limb}{side}"
+
+
+def add_plackets(panels, v, ids, g):
+    """Front opening: both panels continue past the centre and overlap there.
+    The air chambers end on the seal line; the tape covers the overlap."""
+    half, low = g.cuts[g.cuts[:, 0] == aw.CLOSURE][0, 1:3]
+    ids = [i for i in ids if v[i, 2] >= low]
+    for p in panels:
+        line = LineString(p.path(ids))
+        left = "left" in p.name
+        p.placket = line.buffer(half, cap_style="flat")
+        p.tape = line.buffer(half - 0.5, cap_style="flat")
+        sides = [line.offset_curve(d) for d in (half, -half)]
+        inner = max(sides, key=lambda q: p.poly.buffer(0.01).intersection(q).length)
+        p.seal = np.array(inner.coords)
+        p.tape_text = ("LOOP tape, on the inside (upper placket)" if left
+                       else "HOOK tape, on the outside (lower placket)")
+    return half, length(v[ids])
 
 
 def finish_panels(v, todo, g, welds, spacing=12.0):
@@ -445,6 +471,11 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
                 continue
             letter = chr(65 + len(seams) % 26) + "'" * (len(seams) // 26)
             lengths = [length(panels[m].path(ids)) for m in (k, l)]
+            if (g.cuts[:, 0] == aw.CLOSURE).any() and \
+                    abs(v[ids][:, 1]).max() < 0.05 and v[ids][:, 0].mean() > 0:
+                half, size = add_plackets((panels[k], panels[l]), v, ids, g)
+                print(f"  closure: {size:.0f} cm long, plackets overlap {2 * half:g} cm, "
+                      f"tape {2 * half - 1:g} cm wide")
             seams.append((letter, panels[k].name, panels[l].name, length(v[ids]), *lengths))
             arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(v[ids], axis=0), axis=1))]
             n = max(1, round(arc[-1] / spacing))
@@ -514,6 +545,8 @@ def notch_line(p, at, size=0.8):
 
 def outline(p, allowance):
     cut = p.poly.buffer(allowance, join_style="mitre", mitre_limit=2.0)
+    if p.placket is not None:
+        cut = cut.union(p.placket).buffer(0.05).buffer(-0.05)
     return np.array(cut.exterior.coords)
 
 
@@ -546,6 +579,15 @@ def write_svg(path, title, panels, place, width, height, allowance):
             x, y = c + o
             s.append(f'<text x="{x:.2f}" y="{height - y + .35:.2f}" font-size="1" '
                      f'text-anchor="middle">{label}</text>')
+        if p.placket is not None:
+            s.append(f'<polygon points="{pts(np.array(p.tape.exterior.coords), o)}" '
+                     'fill="#0a0" fill-opacity=".15" stroke="#080" stroke-width=".06"/>'
+                     f'<polyline points="{pts(p.seal, o)}" fill="none" stroke="#06c" '
+                     'stroke-width=".12"/>')
+            x, y = np.array(p.tape.centroid.coords[0]) + o
+            s.append(f'<text x="{x:.2f}" y="{height - y:.2f}" font-size="1.3" fill="#060" '
+                     f'text-anchor="middle" transform="rotate(-90 {x:.2f} '
+                     f'{height - y:.2f})">{p.tape_text}</text>')
         x, y = np.array(p.poly.representative_point().coords[0]) + o
         s.append(f'<text x="{x:.2f}" y="{height - y:.2f}" font-size="1.8" '
                  f'text-anchor="middle" font-weight="bold">{p.name}'
@@ -557,7 +599,8 @@ def write_svg(path, title, panels, place, width, height, allowance):
 
 
 def write_dxf(path, panels, place, allowance):
-    """DXF R12 in millimetres; layers CUT, SEAM, WELD, NOTCH, TEXT."""
+    """DXF R12 in millimetres; layers CUT, SEAM, WELD, NOTCH, TEXT, and
+    for a closure SEAL (end of the air chambers) and TAPE."""
     out = ["0", "SECTION", "2", "ENTITIES"]
 
     def poly(layer, q, closed=True):
@@ -582,6 +625,10 @@ def write_dxf(path, panels, place, allowance):
             a, b, c = notch_line(p, at)
             poly("NOTCH", np.array([a, b]) + o, closed=False)
             text(c + o, 0.8, label)
+        if p.placket is not None:
+            poly("TAPE", np.array(p.tape.exterior.coords)[:-1] + o)
+            poly("SEAL", p.seal + o, closed=False)
+            text(np.array(p.tape.centroid.coords[0]) + o, 1.0, p.tape_text)
         text(np.array(p.poly.representative_point().coords[0]) + o, 1.5, p.name + " (2x)")
     out += ["0", "ENDSEC", "0", "EOF"]
     with open(path, "w") as f:
@@ -594,7 +641,7 @@ def pattern(name, cfg):
     v, t = design_surface(g, cfg.res)
     print(f"{name}: surface {len(v)} verts, {len(boundary_loops(t))} openings")
     v, todo, used = make_panels(v, t, g, cfg.tol)
-    panels, seams, on_seam = finish_panels(v, todo, g, aw.weld_centers(g))
+    panels, seams, on_seam = finish_panels(v, todo, g, aw.weld_centers(g, cfg.pitch))
     print(f"  seams: {', '.join(used)}")
     for p in panels:
         q = p.q
@@ -629,9 +676,9 @@ def pattern(name, cfg):
                   f"  seam mismatch {mism:6.2%}  {dt:5.1f} s")
     place, width, height = layout(panels, cfg.allowance, cfg.roll)
     os.makedirs(cfg.out, exist_ok=True)
-    base = os.path.join(cfg.out, f"{name}_pattern")
+    base = os.path.join(cfg.out, f"{cfg.name or name}_pattern")
     title = (f"{name} - scale 1:1 - red: cut, dashed: seam ({cfg.allowance:g} cm "
-             "allowance), blue: dot weld")
+             "allowance), blue: weld")
     write_svg(base + ".svg", title, panels, place, width, height, cfg.allowance)
     write_dxf(base + ".dxf", panels, place, cfg.allowance)
     print(f"  {base}.svg/.dxf: {width:.0f} x {height:.0f} cm per foil layer, "
@@ -664,6 +711,9 @@ def main():
                    help="allowed distortion (95 %% of the area)")
     p.add_argument("--allowance", type=float, default=1.0, help="seam allowance in cm")
     p.add_argument("--roll", type=float, default=140.0, help="foil width in cm")
+    p.add_argument("--pitch", type=float, default=aw.WELD_PITCH,
+                   help="distance between dot welds in cm")
+    p.add_argument("--name", help="file name instead of the garment's")
     p.add_argument("--compare", action="store_true", help="compare flattening methods")
     cfg = p.parse_args(argv)
     bpy.ops.wm.read_factory_settings(use_empty=True)

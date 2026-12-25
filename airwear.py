@@ -5,6 +5,8 @@ No STL in between. Units: 1 Blender unit = 1 cm.
 
     pip install bpy xyzcadrs numba scipy
     python airwear.py shorts --out wear.mp4 --blend wear.blend
+    python airwear.py shorts --load shorts.blend --stress --out stress.mp4
+    python airwear.py shorts --pitch 14 --out wide.mp4    # welds further apart
     python airwear.py --help
 
 Garments: shorts (dimensions of airshorts_frei_auf_tisch_lite_2.py), trousers,
@@ -21,6 +23,7 @@ So a weld is part of the implicit surface: inner and outer foil meet there.
 
 import argparse
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -37,7 +40,6 @@ THICK = 2.0                 # air layer before inflation (needs >= ~2 * res)
 EDGE = 1.0                  # width over which the layer closes at a weld
 WELD_R = 1.2                # radius of a dot weld
 WELD_PITCH = 8.3            # distance between neighbouring welds
-WELD_RIM = 5.0              # keep-out distance to the openings
 BOUNDS = 140.0              # half size of the search volume
 
 # --------------------------------------------------------------------------
@@ -46,6 +48,7 @@ BOUNDS = 140.0              # half size of the search volume
 
 TORSO, LEG_L, LEG_R, ARM_L, ARM_R = range(5)
 ANY = -1
+CLOSURE = -2                # row (CLOSURE, half width, lower end, 0, 0) in `cuts`
 PIVOT = np.array([0.0, 0.0, 45.0])                       # legs meet here, 30 deg
 SHOULDER = np.array([0.0, 17.0, 53.0])
 MIRROR = np.array([1.0, -1.0, 1.0])
@@ -111,7 +114,10 @@ GARMENTS = {
     "trousers": Garment(BODY, 2.0, np.array(_below(24.0) + _legs(126.0) + NO_ARMS)),
     "tshirt": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(24.0))),
     "pullover": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(49.0))),
-    "suit": Garment(BODY, 2.0, np.array(COLLAR + _legs(126.0) + _sleeves(49.0))),
+    # Hook-and-loop closure at the front, from the collar to below the hips:
+    # the chambers end 3 cm left and right of it, flat plackets overlap between.
+    "suit": Garment(BODY, 2.0, np.array(COLLAR + _legs(126.0) + _sleeves(49.0)
+                                        + [(CLOSURE, 3.0, -2.0, 0, 0)])),
 }
 
 
@@ -153,7 +159,10 @@ def to_opening(x, y, z, limb, cuts):
     """Distance to the nearest opening of this limb (negative = cut away)."""
     s = 1e3
     for i in range(cuts.shape[0]):
-        if cuts[i, 0] == -1 or cuts[i, 0] == limb:
+        if cuts[i, 0] == -2:
+            if x > 0.0:
+                s = min(s, max(abs(y) - cuts[i, 1], cuts[i, 2] - z))
+        elif cuts[i, 0] == -1 or cuts[i, 0] == limb:
             s = min(s, cuts[i, 4] - cuts[i, 1] * x - cuts[i, 2] * y - cuts[i, 3] * z)
     return s
 
@@ -237,87 +246,158 @@ def middle_surface(g, res=1.5):
     return v[used], tris.reshape(-1, 3)
 
 
-def weld_centers(g):
-    """Staggered rows of welds around every limb, gaps at the joints filled."""
+def surface_samples(g, count=24000, seed=1):
+    """Evenly spread random points on the middle surface, symmetric in y."""
+    v, t = middle_surface(g)
+    a, b, c = (v[t[:, k]] for k in range(3))
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+    rng = np.random.default_rng(seed)
+    k = rng.choice(len(t), count, p=area / area.sum())
+    u, w = rng.random((2, count, 1))
+    flip = u + w > 1
+    u, w = np.where(flip, 1 - u, u), np.where(flip, 1 - w, w)
+    p = a[k] + u * (b[k] - a[k]) + w * (c[k] - a[k])
+    p[:, 1] = abs(p[:, 1])
+    return p, area.sum()
+
+
+def weld_centers(g, pitch=WELD_PITCH, rounds=126):
+    """Dot welds spread evenly over the whole garment.
+
+    Starts with staggered rows around the limbs, then lets every weld move to
+    the centre of the area it is responsible for (Lloyd's algorithm) until the
+    distances are balanced, also across crotch, armpits and hips. Works on the
+    half y >= 0; the other half is its mirror image.
+    """
     mid = g.ease + THICK / 2
-    limbs = [(TORSO, np.array([0, 0, 6.0]), np.array([0, 0, 1.0]), 64)]
-    if g.bones is AIRSHORTS:
-        limbs = []
-    limbs += [(LEG_L, PIVOT + 20 * LEG_DIR, LEG_DIR, 112),
-              (ARM_L, SHOULDER, ARM_DIR, 56)]
-    row_pitch = WELD_PITCH * math.sqrt(3) / 2
-    raw = []
 
     def onto_surface(p):
         for _ in range(8):
             p = p + (mid - distance(*p, g.bones)[0]) * surface_normal(*p, g.bones)
         return p
 
-    def usable(p, limb):
-        _, owner = distance(*p, g.bones)
-        if (limb is not None and owner != limb) or \
-                to_opening(*p, owner, g.cuts) < WELD_RIM:
-            return False
-        # a flat disc needs a fairly flat place: not in the crotch or armpit
+    def flat(p):
+        """A flat disc needs a fairly flat place, not the fold of the crotch."""
         n = surface_normal(*p, g.bones)
         u = np.cross(n, [0.3, 0.5, 0.8])
         u /= np.linalg.norm(u)
         v = np.cross(n, u)
-        return all(n @ surface_normal(*(p + 3 * d), g.bones) > 0.87
+        return all(n @ surface_normal(*(p + 2.4 * d), g.bones) > 0.82
                    for d in (u, v, -u, -v, .7 * (u + v), .7 * (u - v),
                              .7 * (v - u), -.7 * (u + v)))
 
-    for limb, start, axis, length in limbs:
+    points, total = surface_samples(g)
+    owner = np.array([distance(*p, g.bones)[1] for p in points])
+    rim = np.array([to_opening(*p, o, g.cuts) for p, o in zip(points, owner)])
+    # The closed edge at an opening holds the foils together like a row of welds.
+    inside = rim > 0.35 * pitch
+    # 0.85: a relaxed pattern is never perfectly hexagonal
+    count = 0.85 * total * inside.mean() / (math.sqrt(3) / 2 * pitch ** 2)
+    points, rim = points[inside], rim[inside]
+    normals = np.array([surface_normal(*p, g.bones) for p in points])
+    ok = points[(rim > WELD_R + 2 * EDGE)
+                & np.array([flat(p) for p in points])]          # allowed places
+
+    # start: staggered rows around every limb
+    limbs = [(LEG_L, PIVOT + 20 * LEG_DIR, LEG_DIR), (ARM_L, SHOULDER, ARM_DIR)]
+    if g.bones is not AIRSHORTS:
+        limbs.append((TORSO, np.array([0, 0, 6.0]), np.array([0, 0, 1.0])))
+    sites = []
+    for limb, start, axis in limbs:
+        mine = ok[[distance(*p, g.bones)[1] == limb for p in ok]]
+        if not len(mine):
+            continue
         e1 = np.array([1.0, 0, 0])
         e2 = np.cross(axis, e1)
-        phi = np.linspace(0, 2 * np.pi, 181)
-        columns = None
-        for row in range(int(length / row_pitch) + 1):
-            c = start + axis * row * row_pitch
-            ring = []
-            for a in phi:                              # ray from the bone
-                u, r = math.cos(a) * e1 + math.sin(a) * e2, 0.0
-                for _ in range(60):
-                    step = mid - distance(*(c + r * u), g.bones)[0]
-                    r += step
-                    if abs(step) < 1e-3 or r > 40:
-                        break
-                ring.append(c + r * u)
-            ring = np.array(ring)
-            arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(ring, axis=0), axis=1))]
-            want = arc[-1] / WELD_PITCH
-            if columns is None or abs(want - columns) > 1.0:
-                columns = max(4, round(want))
+        along = (mine - start) @ axis
+        angle = np.arctan2((mine - start) @ e2, (mine - start) @ e1)
+        radius = np.hypot((mine - start) @ e1, (mine - start) @ e2)
+        columns = max(4, round(2 * np.pi * radius.mean() / pitch))
+        row = 0
+        while (at := along.min() + 0.3 * pitch + row * pitch * math.sqrt(3) / 2) < along.max():
             for k in range(columns):
-                t = (k + 0.5 * (row % 2)) / columns * arc[-1]
-                p = np.array([np.interp(t, arc, ring[:, j]) for j in range(3)])
-                p = onto_surface(p)
-                if usable(p, limb) and (limb == TORSO or p[1] > 0.45 * WELD_PITCH):
-                    raw.append(p)
-                    if limb != TORSO:
-                        raw.append(p * MIRROR)
+                phi = 2 * np.pi * (k + 0.5 * (row % 2)) / columns
+                turn = abs((angle - phi + np.pi) % (2 * np.pi) - np.pi) * radius
+                off = np.hypot(along - at, turn)
+                if off.min() < 0.3 * pitch:
+                    sites.append(mine[off.argmin()])
+            row += 1
+    sites = np.array(sites)
 
-    welds = []
-    for p in raw:                                      # first come, first served
-        if all(np.linalg.norm(p - q) > 0.8 * WELD_PITCH for q in welds):
-            welds.append(p)
-    # largest remaining gaps, symmetric
-    v, _ = middle_surface(g, 2.0)
-    v = v[[c[1] >= 0 and usable(c, None) for c in v]]
-    gap = np.min(np.linalg.norm(v[:, None] - np.array(welds)[None], axis=2), axis=1)
-    while gap.max() > 0.95 * WELD_PITCH:
-        p = v[gap.argmax()].copy()
-        centred = p[1] < 0.45 * WELD_PITCH
-        p = onto_surface(p * [1, not centred, 1])
-        p[1] *= not centred
-        gap[gap.argmax()] = 0                          # this spot is done
-        if not usable(p, None) or \
-                min(np.linalg.norm(p - q) for q in welds) < 0.7 * WELD_PITCH:
-            continue
-        for q in ([p] if centred else [p, p * MIRROR]):
-            welds.append(q)
-            gap = np.minimum(gap, np.linalg.norm(v - q, axis=1))
-    return np.array(welds)
+    def nearest(p, n, s):
+        """Index of the responsible weld for every point: mirrored welds count
+        from len(s) on, welds on the other side of a gap do not count."""
+        both = np.concatenate([s, s * MIRROR])
+        facing = np.array([surface_normal(*q, g.bones) for q in both])
+        d = np.linalg.norm(p[:, None] - both[None], axis=2)
+        d[n @ facing.T < -0.3] += 100.0
+        k = d.argmin(axis=1)
+        return k, d[np.arange(len(p)), k]
+
+    def tidy(s):
+        """Welds close to the middle belong on it (one instead of two)."""
+        s = s.copy()
+        for i in np.nonzero(s[:, 1] < 0.36 * pitch)[0]:
+            s[i] = onto_surface(s[i] * [1, 0, 1]) * [1, 0, 1]
+        return s
+
+    # right number of welds: a weld on the middle counts once, others twice
+    sites = tidy(sites)
+    for _ in range(500):
+        have = 2 * len(sites) - (sites[:, 1] == 0).sum()
+        both = np.concatenate([sites, (sites * MIRROR)[sites[:, 1] > 0]])
+        d = np.linalg.norm(sites[:, None] - both[None], axis=2)
+        d[np.arange(len(sites)), np.arange(len(sites))] = 1e9
+        if d.min() < 0.6 * pitch or have > count + 1:
+            sites = np.delete(sites, d.min(axis=1).argmin(), axis=0)
+        elif have < count - 1:
+            _, gap = nearest(points[::4], normals[::4], sites)
+            new = points[::4][gap.argmax()]
+            if gap.max() < 0.6 * pitch:
+                break
+            sites = tidy(np.concatenate([sites, new[None]]))
+        else:
+            break
+
+    for turn in range(rounds):
+        if turn % 10 == 9 and turn < rounds - 5:
+            sites = tidy(sites)
+            both = np.concatenate([sites, (sites * MIRROR)[sites[:, 1] > 0]])
+            d = np.linalg.norm(sites[:, None] - both[None], axis=2)
+            d[np.arange(len(sites)), np.arange(len(sites))] = 1e9
+            if d.min() < 0.68 * pitch:                 # squeezed in, one goes
+                sites = np.delete(sites, d.min(axis=1).argmin(), axis=0)
+        k, _d = nearest(points[::2], normals[::2], sites)
+        n = len(sites)
+        p = np.where((k >= n)[:, None], points[::2] * MIRROR, points[::2])
+        k = k % n
+        size = np.bincount(k, minlength=n)
+        centre = np.stack([np.bincount(k, p[:, j], n) for j in range(3)], axis=1)
+        centre = np.where(size[:, None] > 0, centre / np.maximum(size, 1)[:, None], sites)
+        centre[sites[:, 1] == 0, 1] = 0.0
+        for i in range(n):
+            target = sites[i] + 1.5 * (centre[i] - sites[i])      # over-relaxed
+            target = ok[np.linalg.norm(ok - target, axis=1).argmin()].copy()
+            if sites[i, 1] == 0:
+                target = onto_surface(target * [1, 0, 1]) * [1, 0, 1]
+            sites[i] = target
+
+    out = []
+    for p in sites:
+        q = onto_surface(p)
+        if p[1] == 0:
+            q[1] = 0.0
+            out.append(q)
+        else:
+            out.extend([q, q * MIRROR])
+    out = np.array(out)
+    d = np.linalg.norm(out[:, None] - out[None], axis=2) + 1e9 * np.eye(len(out))
+    d = d.min(axis=1)
+    _, gap = nearest(points, normals, out)
+    print(f"welds: {len(out)}, distance to the next one {d.min():.1f} .. "
+          f"{np.median(d):.1f} .. {d.max():.1f} cm (spread {d.std() / d.mean():.0%}), "
+          f"largest gap: {gap.max():.1f} cm from a weld")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -410,6 +490,60 @@ def add_weld_discs(obj, welds, g):
     bm.free()
 
 
+def add_closure(obj, g, step=1.2):
+    """Close the front opening with a flat strip: the overlapping plackets
+    held by hook-and-loop tape. Returns the vertex indices of the strip.
+
+    One layer of foil in the model. Triangles alternate their winding like on
+    the weld discs, there is no air pressure behind the strip.
+    """
+    rows = g.cuts[g.cuts[:, 0] == CLOSURE]
+    if not len(rows):
+        return []
+    half, low = rows[0, 1:3]
+    top = g.cuts[(g.cuts[:, 0] == ANY) & (g.cuts[:, 3] == 1), 4].min()
+    mid = g.ease + THICK / 2
+
+    def front(y, z):                               # point on the middle surface
+        a, b = 0.0, 60.0
+        for _ in range(40):
+            x = (a + b) / 2
+            a, b = (x, b) if distance(x, y, z, g.bones)[0] < mid else (a, x)
+        return np.array([a, y, z])
+
+    z = np.linspace(low, top, 400)
+    line = np.array([front(0, k) for k in z])
+    arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
+    z = np.interp(np.arange(0, arc[-1], step), arc, z)
+    y = np.linspace(-half, half, round(2 * half / step) + 1)
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    co = np.array([v.co[:] for v in bm.verts])
+    grid, strip = [], []
+    for i, zi in enumerate(z):
+        row = []
+        for k, yk in enumerate(y):
+            p = front(yk, zi)
+            if i == 0 or k in (0, len(y) - 1):     # joined to the chambers
+                row.append(bm.verts[int(np.linalg.norm(co - p, axis=1).argmin())])
+            else:
+                row.append(bm.verts.new(p))
+                strip.append(len(co) + len(strip))
+                bm.verts.ensure_lookup_table()
+        grid.append(row)
+    for a, b in zip(grid, grid[1:]):
+        for k in range(len(y) - 1):
+            for tri in ((a[k], a[k + 1], b[k + 1]), (a[k], b[k], b[k + 1])):
+                if len(set(tri)) == 3 and bm.faces.get(tri) is None:
+                    bm.faces.new(tri)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.vertex_groups.new(name="Velcro").add(strip, 1.0, 'REPLACE')
+    return strip
+
+
 # --------------------------------------------------------------------------
 # Inflation
 # --------------------------------------------------------------------------
@@ -462,7 +596,7 @@ def positions(obj):
     return co.reshape(-1, 3)
 
 
-def measure(obj, body_obj, foil_tris, inner, frames):
+def measure(obj, body_obj, foil_tris, inner, outer, frames):
     """Print air volume, foil strain and contact with the body."""
     from mathutils.bvhtree import BVHTree
     bvh = BVHTree.FromObject(body_obj, bpy.context.evaluated_depsgraph_get())
@@ -482,12 +616,151 @@ def measure(obj, body_obj, foil_tris, inner, frames):
             gap.append(dist)
             inside += (v - np.array(hit)) @ np.array(normal) < -0.05
         gap = np.array(gap)
+        loft = [bvh.find_nearest(v)[3] for v in co[outer]]
         rows.append((f, volume, np.median(strain), np.percentile(strain, 95),
-                     (gap < 0.6).mean(), inside))
+                     (gap < 0.6).mean(), inside, np.median(loft)))
         print("frame {:3d}: air {:6.0f} cm3 | strain median {:+.1%} p95 {:+.1%}"
               " | inner foil touching body {:.0%} | vertices inside body {}"
+              " | outer foil {:.1f} cm off the body"
               .format(*rows[-1]))
     return rows
+
+
+# --------------------------------------------------------------------------
+# Film stress
+# --------------------------------------------------------------------------
+
+# Real foil this stands for; only used to print MPa instead of model units.
+PRESSURE_PA = 3000.0        # inflation pressure
+FOIL_MM = 0.2               # foil thickness
+MPA = PRESSURE_PA * 0.01 / (FOIL_MM * 1e-3) * 1e-6    # MPa per (pressure * cm)
+
+
+def film_stress(obj, cfg):
+    """Largest principal stress in MPa, (frames, vertices), from the bake.
+
+    Averages the forces of the springs around every vertex to a stress tensor
+    (virial). Checked against p*R/2 (sphere) and p*R, p*R/2 (cylinder): the
+    error is below 10 %. Strain per triangle, in contrast, is mostly noise of
+    the raster mesh.
+    """
+    me = obj.data
+    n = len(me.vertices)
+    ed = np.array([e.vertices[:] for e in me.edges])
+    tris = np.array([p.vertices[:] for p in me.polygons])
+    rest = np.array([v.co[:] for v in me.vertices])
+    rest_len = np.linalg.norm(rest[ed[:, 0]] - rest[ed[:, 1]], axis=1)
+    # Blender: force = stiffness / mean rest length * elongation
+    stiffness = obj.modifiers["Cloth"].settings.tension_stiffness / rest_len.mean()
+
+    def with_neighbours(x):
+        y = x.copy()
+        np.add.at(y, ed[:, 0], x[ed[:, 1]])
+        np.add.at(y, ed[:, 1], x[ed[:, 0]])
+        return y
+
+    out = np.empty((cfg.frames, n), dtype=np.float32)
+    for f in range(cfg.frames):
+        bpy.context.scene.frame_set(f + 1)
+        co = positions(obj)
+        d = co[ed[:, 0]] - co[ed[:, 1]]
+        size = np.linalg.norm(d, axis=1)
+        force = stiffness * np.maximum(size - rest_len, 0.0)
+        a, b, c = (co[tris[:, k]] for k in range(3))
+        area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 6
+        area = np.bincount(tris.ravel(), np.repeat(area, 3), n)
+        share = np.einsum("n,ni,nj->nij", 0.5 * force / np.maximum(size, 1e-9), d, d)
+        tensor = np.zeros((n, 3, 3))
+        np.add.at(tensor, ed[:, 0], share)
+        np.add.at(tensor, ed[:, 1], share)
+        tensor = with_neighbours(tensor) / with_neighbours(area)[:, None, None]
+        out[f] = np.linalg.eigvalsh(tensor)[:, 2] * MPA
+    last = out[-1]
+    print("film stress at the end: median {:.2f}, p95 {:.2f}, p99 {:.2f} MPa "
+          "({:g} kPa, {:g} mm foil)".format(*np.percentile(last, [50, 95, 99]),
+                                          PRESSURE_PA / 1000, FOIL_MM))
+    if "Velcro" in obj.vertex_groups:
+        k = obj.vertex_groups["Velcro"].index
+        load = last[[any(g.group == k for g in v.groups) for v in me.vertices]]
+        load = load * FOIL_MM * 10                 # MPa * mm = N/mm -> N/cm
+        print("pull on the closure: median {:.1f}, p95 {:.1f}, max {:.1f} N per cm "
+              "of length".format(*np.percentile(load, [50, 95, 100])))
+    return out
+
+
+def show_stress(obj, stress, top):
+    """Color the foil green - yellow - red (0 .. top MPa) and add a scale."""
+    me = obj.data
+    me.attributes.new("Stress", 'FLOAT', 'POINT')
+
+    def update(scene, *_):
+        k = min(max(scene.frame_current, 1), len(stress)) - 1
+        me.attributes["Stress"].data.foreach_set("value", stress[k])
+        me.update()
+
+    bpy.app.handlers.frame_change_post.append(update)
+
+    stops = ((0.0, (0, .45, .05, 1)), (0.5, (1, .75, 0, 1)), (1.0, (.8, 0, 0, 1)))
+
+    def ramp(nodes):
+        node = nodes.new("ShaderNodeValToRGB")
+        node.color_ramp.elements.new(0.5)
+        for e, (at, color) in zip(node.color_ramp.elements, stops):
+            e.position, e.color = at, color
+        return node
+
+    nt = bpy.data.materials["Foil"].node_tree
+    front = next(k for k in nt.nodes if k.type == 'BSDF_PRINCIPLED')
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = "Stress"
+    scale = nt.nodes.new("ShaderNodeMath")
+    scale.operation = 'DIVIDE'
+    scale.inputs[1].default_value = top
+    colors = ramp(nt.nodes)
+    nt.links.new(attr.outputs["Fac"], scale.inputs[0])
+    nt.links.new(scale.outputs[0], colors.inputs[0])
+    nt.links.new(colors.outputs[0], front.inputs["Base Color"])
+
+    # scale bar, fixed to the camera
+    cam = bpy.context.scene.camera
+
+    def attach(name, data, x, y):
+        o = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(o)
+        o.parent = cam
+        o.location = (x, y, -10)
+        o.visible_shadow = o.visible_diffuse = o.visible_glossy = False
+        return o
+
+    def glow(name):
+        m = bpy.data.materials.new(name)
+        n = m.node_tree.nodes
+        emit = n.new("ShaderNodeEmission")
+        m.node_tree.links.new(emit.outputs[0], next(
+            k for k in n if k.type == 'OUTPUT_MATERIAL').inputs["Surface"])
+        return m, n, emit
+
+    m, n, emit = glow("Scale")
+    colors, coord, sep = (ramp(n), n.new("ShaderNodeTexCoord"),
+                          n.new("ShaderNodeSeparateXYZ"))
+    m.node_tree.links.new(coord.outputs["Generated"], sep.inputs[0])
+    m.node_tree.links.new(sep.outputs["X"], colors.inputs[0])
+    m.node_tree.links.new(colors.outputs[0], emit.inputs[0])
+    bar = bpy.data.meshes.new("Scale")
+    bar.from_pydata([(0, 0, 0), (1.6, 0, 0), (1.6, .13, 0), (0, .13, 0)], [],
+                    [(0, 1, 2, 3)])
+    bar.materials.append(m)
+    attach("Scale", bar, -3.3, -1.7)
+    ink, n, emit = glow("Ink")
+    emit.inputs[0].default_value = (.01, .01, .01, 1)
+    labels = [(-3.4 + 1.6 * k / 3, -1.87, f"{top * k / 3:.1f}") for k in range(4)]
+    labels += [(-3.3, -1.34, "film stress [MPa]"),
+               (-3.3, -1.51, f"{PRESSURE_PA / 1000:g} kPa, {FOIL_MM:g} mm foil")]
+    for x, y, text in labels:
+        t = bpy.data.curves.new("Label", 'FONT')
+        t.body, t.size = text, 0.14
+        t.materials.append(ink)
+        attach("Label", t, x, y)
 
 
 # --------------------------------------------------------------------------
@@ -621,6 +894,11 @@ def parse_args():
     p.add_argument("--modulus", type=float, default=200.0,
                    help="foil modulus per unit pressure, in cm")
     p.add_argument("--quality", type=int, default=8, help="solver steps/frame")
+    p.add_argument("--pitch", type=float, default=WELD_PITCH,
+                   help="distance between dot welds in cm")
+    p.add_argument("--stress", action="store_true", help="color the film stress")
+    p.add_argument("--stress-top", type=float, default=1.5, help="MPa shown as red")
+    p.add_argument("--load", help="use a scene saved with --blend, no simulation")
     p.add_argument("--no-welds", action="store_true", help="for comparison")
     p.add_argument("--samples", type=int, default=10)
     p.add_argument("--blend", help="save the baked scene here")
@@ -633,19 +911,33 @@ def parse_args():
 
 def main():
     cfg = parse_args()
+    if cfg.load:
+        bpy.ops.wm.open_mainfile(filepath=cfg.load)
+        wear = bpy.data.objects[cfg.garment]
+        cfg.frames = wear.modifiers["Cloth"].point_cache.frame_end
+    else:
+        wear = simulate(cfg)
+    if cfg.stress:
+        show_stress(wear, film_stress(wear, cfg), cfg.stress_top)
+    if cfg.out:
+        write_video(os.path.abspath(cfg.out))
+
+
+def simulate(cfg):
+    """Mesh, bake and picture; returns the garment object."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.frame_start, scene.frame_end = 1, cfg.frames
 
     g = GARMENTS[cfg.garment]
     openings = {"shorts": 3, "trousers": 3, "suit": 5}.get(cfg.garment, 4)
-    welds = weld_centers(g)
+    welds = weld_centers(g, cfg.pitch)
     if cfg.no_welds:
         welds = welds[:0]
     print(f"{len(welds)} dot welds")
     # Two foils joined along b openings have genus b - 1, plus one per weld.
     # An unlucky raster position can break a thin spot, so try a few.
-    for res in cfg.res * np.array([1.0, 0.97, 1.03, 0.94, 0.91]):
+    for res in cfg.res * np.array([1.0, 0.97, 1.03, 0.94, 0.91, 0.985, 0.955, 0.925, 0.88, 0.85]):
         wear = xbl.render_to_blender(chamber_field(g, welds), float(res),
                                      name=cfg.garment, min_val=-BOUNDS, max_val=BOUNDS)[0]
         edge = clean(wear, res, openings - 1 + len(welds))
@@ -657,7 +949,10 @@ def main():
     foil_tris = np.array([p.vertices[:] for p in wear.data.polygons])
     rest = np.array([v.co[:] for v in wear.data.vertices])
     inner = np.nonzero([distance(*c, g.bones)[0] < g.ease + 0.2 * THICK for c in rest])[0]
+    outer = np.nonzero([distance(*c, g.bones)[0] > g.ease + 0.8 * THICK for c in rest])[0]
     add_weld_discs(wear, welds, g)
+    with_discs = len(wear.data.polygons)
+    add_closure(wear, g)
 
     dummy = xbl.render_to_blender(body_field(), 1.5, name="Body",
                                   min_val=-BOUNDS, max_val=BOUNDS)[0]
@@ -667,14 +962,17 @@ def main():
 
     mats = [material("Foil", (.02, .16, .55), (.95, .35, .03), .28, .5),
             material("Weld", (.01, .07, .28), (.01, .07, .28), .4),
+            material("Velcro", (.02, .02, .025), (.02, .02, .025), .95),
             material("Dummy", (.62, .56, .48), (.30, .27, .24), .7)]
-    for obj, slots in ((wear, mats[:2]), (dummy, mats[2:])):
+    for obj, slots in ((wear, mats[:3]), (dummy, mats[3:])):
         obj.data.materials.clear()
         for m in slots:
             obj.data.materials.append(m)
         obj.data.polygons.foreach_set("use_smooth", [True] * len(obj.data.polygons))
-    disc = np.arange(len(wear.data.polygons)) >= len(foil_tris)
-    wear.data.polygons.foreach_set("material_index", disc.astype(np.int32))
+    face = np.arange(len(wear.data.polygons))
+    disc = (face >= len(foil_tris)) & (face < with_discs)
+    wear.data.polygons.foreach_set(
+        "material_index", np.where(disc, 1, 2 * (face >= with_discs)).astype(np.int32))
     wear.data.polygons.foreach_set("use_smooth", ~disc)
 
     add_cloth(wear, edge, cfg)
@@ -685,13 +983,12 @@ def main():
         raise RuntimeError("cloth bake failed")
     print(f"baked in {time.perf_counter() - t0:.0f} s")
     n = cfg.frames
-    measure(wear, dummy, foil_tris, inner, sorted({1, n // 4, n // 2, 3 * n // 4, n - 5, n}))
+    measure(wear, dummy, foil_tris, inner, outer, sorted({1, n // 4, n // 2, 3 * n // 4, n - 5, n}))
 
     setup_picture(cfg, mats, rest.min(axis=0), rest.max(axis=0))
     if cfg.blend:
-        bpy.ops.wm.save_as_mainfile(filepath=cfg.blend, compress=True)
-    if cfg.out:
-        write_video(cfg.out)
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(cfg.blend), compress=True)
+    return wear
 
 
 if __name__ == "__main__":
