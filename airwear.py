@@ -10,7 +10,7 @@ No STL in between. Units: 1 Blender unit = 1 cm.
     python airwear.py --help
 
 Garments: shorts (dimensions of airshorts_frei_auf_tisch_lite_2.py), trousers,
-tshirt, pullover, suit. The sewing pattern comes from airwear_pattern.py.
+tshirt, pullover, suit, suit_hood. The sewing pattern comes from airwear_pattern.py.
 
 The solid described by `chamber_field` is the AIR between the two foils; its
 surface is the foil. The half thickness of that air layer drops to zero
@@ -39,7 +39,8 @@ import xyzcadrs.blender as xbl
 THICK = 2.0                 # air layer before inflation (needs >= ~2 * res)
 EDGE = 1.0                  # width over which the layer closes at a weld
 WELD_R = 1.2                # radius of a dot weld
-WELD_PITCH = 8.3            # distance between neighbouring welds
+WELD_PITCH = 11.0           # distance between neighbouring welds; flat foils need
+                            # room to bulge, 8 cm gives a thin, wrinkled quilt
 BOUNDS = 140.0              # half size of the search volume
 
 # --------------------------------------------------------------------------
@@ -48,7 +49,8 @@ BOUNDS = 140.0              # half size of the search volume
 
 TORSO, LEG_L, LEG_R, ARM_L, ARM_R = range(5)
 ANY = -1
-CLOSURE = -2                # row (CLOSURE, half width, lower end, 0, 0) in `cuts`
+CLOSURE = -2                # row (CLOSURE, half width, lower end, upper end, 0)
+FACE = -3                   # row (FACE, centre z, half width, half height, 0)
 PIVOT = np.array([0.0, 0.0, 45.0])                       # legs meet here, 30 deg
 SHOULDER = np.array([0.0, 17.0, 53.0])
 MIRROR = np.array([1.0, -1.0, 1.0])
@@ -81,6 +83,7 @@ class Garment:
     bones: np.ndarray       # shape the garment follows
     ease: float             # inner foil sits this far outside of it
     cuts: np.ndarray        # openings: rows (limb, normal, c), keeps n.p < c
+    openings: int           # number of openings, fixes the expected topology
 
 
 def _opening(limb, start, direction, length):
@@ -108,16 +111,23 @@ def _below(z):
 
 
 COLLAR = _below(69.0)
+# Foil does not stretch: without a slit the head (60 cm) does not fit through
+# the collar (57 cm).
+NECK_SLIT = [(CLOSURE, 3.0, 46.0, 1e3, 0)]
 NO_ARMS = [(ARM_L, 0, 0, 0, -1), (ARM_R, 0, 0, 0, -1)]
 GARMENTS = {
-    "shorts": Garment(AIRSHORTS, 0.0, np.array(_below(20.0) + _legs(90.0))),
-    "trousers": Garment(BODY, 2.0, np.array(_below(24.0) + _legs(126.0) + NO_ARMS)),
-    "tshirt": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(24.0))),
-    "pullover": Garment(BODY, 2.0, np.array(COLLAR + _above(6.0) + _sleeves(49.0))),
+    "shorts": Garment(AIRSHORTS, 0.0, np.array(_below(20.0) + _legs(90.0)), 3),
+    "trousers": Garment(BODY, 2.0, np.array(_below(24.0) + _legs(126.0) + NO_ARMS), 3),
+    "tshirt": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(24.0)), 4),
+    "pullover": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(49.0)), 4),
     # Hook-and-loop closure at the front, from the collar to below the hips:
     # the chambers end 3 cm left and right of it, flat plackets overlap between.
     "suit": Garment(BODY, 2.0, np.array(COLLAR + _legs(126.0) + _sleeves(49.0)
-                                        + [(CLOSURE, 3.0, -2.0, 0, 0)])),
+                                        + [(CLOSURE, 3.0, -2.0, 1e3, 0)]), 5),
+    # With a hood the closure runs up to the opening for the face.
+    "suit_hood": Garment(BODY, 2.0, np.array(
+        _legs(126.0) + _sleeves(49.0)
+        + [(CLOSURE, 3.0, -2.0, 87.0, 0), (FACE, 87.0, 8.0, 10.0, 0)]), 5),
 }
 
 
@@ -161,7 +171,11 @@ def to_opening(x, y, z, limb, cuts):
     for i in range(cuts.shape[0]):
         if cuts[i, 0] == -2:
             if x > 0.0:
-                s = min(s, max(abs(y) - cuts[i, 1], cuts[i, 2] - z))
+                s = min(s, max(abs(y) - cuts[i, 1], cuts[i, 2] - z, z - cuts[i, 3]))
+        elif cuts[i, 0] == -3:
+            if x > 0.0:
+                r = math.sqrt((y / cuts[i, 2]) ** 2 + ((z - cuts[i, 1]) / cuts[i, 3]) ** 2)
+                s = min(s, (r - 1.0) * min(cuts[i, 2], cuts[i, 3]) + cuts[i, 4])
         elif cuts[i, 0] == -1 or cuts[i, 0] == limb:
             s = min(s, cuts[i, 4] - cuts[i, 1] * x - cuts[i, 2] * y - cuts[i, 3] * z)
     return s
@@ -501,7 +515,9 @@ def add_closure(obj, g, step=1.2):
     if not len(rows):
         return []
     half, low = rows[0, 1:3]
-    top = g.cuts[(g.cuts[:, 0] == ANY) & (g.cuts[:, 3] == 1), 4].min()
+    face = g.cuts[g.cuts[:, 0] == FACE]
+    top = face[0, 1] - face[0, 3] if len(face) else \
+        g.cuts[(g.cuts[:, 0] == ANY) & (g.cuts[:, 3] == 1), 4].min()
     mid = g.ease + THICK / 2
 
     def front(y, z):                               # point on the middle surface
@@ -547,6 +563,33 @@ def add_closure(obj, g, step=1.2):
 # --------------------------------------------------------------------------
 # Inflation
 # --------------------------------------------------------------------------
+
+def use_equal_foils(obj, g):
+    """Give both foils the size of the sewing pattern.
+
+    The pattern is made from the surface in the middle and used for the inner
+    and the outer foil. In the mesh the outer foil is wider than the inner
+    one, so the unstretched lengths come from a second shape in which both
+    lie (almost) on the middle surface.
+    """
+    co = rest_positions(obj)
+    for i, p in enumerate(co):
+        off = distance(*p, g.bones)[0] - g.ease - THICK / 2
+        co[i] = p - 0.95 * off * surface_normal(*p, g.bones)
+    obj.shape_key_add(name="Basis")
+    key = obj.shape_key_add(name="Pattern")
+    key.data.foreach_set("co", co.ravel())
+    obj.modifiers["Cloth"].settings.rest_shape_key = key
+
+
+def rest_positions(obj):
+    """Vertex positions that define the unstretched foil."""
+    keys = obj.data.shape_keys
+    points = keys.key_blocks["Pattern"].data if keys else obj.data.vertices
+    co = np.empty(len(points) * 3)
+    points.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
 
 def add_cloth(obj, edge, cfg):
     """Cloth with foil properties per area, converted to springs and vertices.
@@ -601,7 +644,7 @@ def measure(obj, body_obj, foil_tris, inner, outer, frames):
     from mathutils.bvhtree import BVHTree
     bvh = BVHTree.FromObject(body_obj, bpy.context.evaluated_depsgraph_get())
     ed = np.array([e.vertices[:] for e in obj.data.edges])
-    rest_co = np.array([v.co[:] for v in obj.data.vertices])
+    rest_co = rest_positions(obj)
     rest = np.linalg.norm(rest_co[ed[:, 0]] - rest_co[ed[:, 1]], axis=1)
     rows = []
     for f in frames:
@@ -609,7 +652,7 @@ def measure(obj, body_obj, foil_tris, inner, outer, frames):
         co = positions(obj)
         a, b, c = (co[foil_tris[:, k]] for k in range(3))
         volume = np.einsum("ij,ij->", a, np.cross(b, c)) / 6
-        strain = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1) / rest - 1
+        strain = np.linalg.norm(co[ed[:, 0]] - co[ed[:, 1]], axis=1) / np.maximum(rest, 0.05) - 1
         gap, inside = [], 0
         for v in co[inner]:
             hit, normal, _, dist = bvh.find_nearest(v)
@@ -648,7 +691,7 @@ def film_stress(obj, cfg):
     n = len(me.vertices)
     ed = np.array([e.vertices[:] for e in me.edges])
     tris = np.array([p.vertices[:] for p in me.polygons])
-    rest = np.array([v.co[:] for v in me.vertices])
+    rest = rest_positions(obj)
     rest_len = np.linalg.norm(rest[ed[:, 0]] - rest[ed[:, 1]], axis=1)
     # Blender: force = stiffness / mean rest length * elongation
     stiffness = obj.modifiers["Cloth"].settings.tension_stiffness / rest_len.mean()
@@ -899,6 +942,8 @@ def parse_args():
     p.add_argument("--stress", action="store_true", help="color the film stress")
     p.add_argument("--stress-top", type=float, default=1.5, help="MPa shown as red")
     p.add_argument("--load", help="use a scene saved with --blend, no simulation")
+    p.add_argument("--unequal-foils", action="store_true",
+                   help="outer foil wider than the inner one, unlike the pattern")
     p.add_argument("--no-welds", action="store_true", help="for comparison")
     p.add_argument("--samples", type=int, default=10)
     p.add_argument("--blend", help="save the baked scene here")
@@ -930,7 +975,6 @@ def simulate(cfg):
     scene.frame_start, scene.frame_end = 1, cfg.frames
 
     g = GARMENTS[cfg.garment]
-    openings = {"shorts": 3, "trousers": 3, "suit": 5}.get(cfg.garment, 4)
     welds = weld_centers(g, cfg.pitch)
     if cfg.no_welds:
         welds = welds[:0]
@@ -940,7 +984,7 @@ def simulate(cfg):
     for res in cfg.res * np.array([1.0, 0.97, 1.03, 0.94, 0.91, 0.985, 0.955, 0.925, 0.88, 0.85]):
         wear = xbl.render_to_blender(chamber_field(g, welds), float(res),
                                      name=cfg.garment, min_val=-BOUNDS, max_val=BOUNDS)[0]
-        edge = clean(wear, res, openings - 1 + len(welds))
+        edge = clean(wear, res, g.openings - 1 + len(welds))
         if edge:
             break
         bpy.data.objects.remove(wear)
@@ -976,6 +1020,8 @@ def simulate(cfg):
     wear.data.polygons.foreach_set("use_smooth", ~disc)
 
     add_cloth(wear, edge, cfg)
+    if not cfg.unequal_foils:
+        use_equal_foils(wear, g)
     t0 = time.perf_counter()
     with bpy.context.temp_override(scene=scene, object=wear, active_object=wear):
         bpy.ops.ptcache.bake_all(bake=True)

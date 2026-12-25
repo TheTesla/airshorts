@@ -287,6 +287,10 @@ def candidate_seams(g):
         seams["waist"] = lambda p: limb(p, (aw.LEG_L, aw.LEG_R))
         if (g.cuts[:, 4] == aw.COLLAR[0][4]).any():
             seams["collar"] = lambda p: p[2] - 62.0
+        if (g.cuts[:, 0] == aw.FACE).any():
+            seams["hood"] = lambda p: p[2] - 70.0
+            seams["hood strip"] = lambda p: max(abs(p[1]) - 5.0, 70.0 - p[2],
+                                                 min(p[0], 87.0 - p[2]))
     return seams
 
 
@@ -343,6 +347,15 @@ def make_panels(v, t, g, tol):
         for l in np.unique(nl):
             for p in split(nt[nl == l], ns[nl == l]):
                 todo.append((p, *flat(v, p)))
+    if "hood strip" in used:                       # one piece, no seams inside
+        inside = [max(map(seams["hood strip"], v[np.unique(p[0])])) < 0.01 for p in todo]
+        strip = np.concatenate([p[0] for p, i in zip(todo, inside) if i])
+        uv, q = flat(v, strip)
+        # Tiny pieces are harder to weld than a strip with a few wrinkles.
+        if uv is not None and q["p95"] <= max(tol, 0.05):
+            todo = [p for p, i in zip(todo, inside) if not i] + [(strip, uv, q)]
+        else:
+            print(f"    hood strip stays in pieces, p95 {q['p95']:.1%}")
     return v, todo, used
 
 
@@ -416,6 +429,7 @@ class Panel:
         self.notches, self.welds = [], []          # (point, label), points
         self.placket = self.tape = None            # polygons
         self.seal, self.tape_text = None, ""       # end of the air chambers
+        self.valve = None
 
     def path(self, ids):
         return self.uv[[self.local[int(i)] for i in ids]]
@@ -424,6 +438,8 @@ class Panel:
 def panel_name(points, g):
     c = points.mean(axis=0)                        # left/right of the wearer
     side = "" if abs(c[1]) < 2 else " left" if c[1] > 0 else " right"
+    if (g.cuts[:, 0] == aw.FACE).any() and side == "" and points[:, 2].min() > 69:
+        return "hood strip"
     limbs = [aw.distance(*p, g.bones)[1] for p in points]
     limb = "sleeve" if np.mean(np.array(limbs) >= aw.ARM_L) > 0.5 else "body"
     return f"{'front' if c[0] > 0 else 'back'} {limb}{side}"
@@ -432,8 +448,8 @@ def panel_name(points, g):
 def add_plackets(panels, v, ids, g):
     """Front opening: both panels continue past the centre and overlap there.
     The air chambers end on the seal line; the tape covers the overlap."""
-    half, low = g.cuts[g.cuts[:, 0] == aw.CLOSURE][0, 1:3]
-    ids = [i for i in ids if v[i, 2] >= low]
+    half, low, high = g.cuts[g.cuts[:, 0] == aw.CLOSURE][0, 1:4]
+    ids = [i for i in ids if low <= v[i, 2] <= high]
     for p in panels:
         line = LineString(p.path(ids))
         left = "left" in p.name
@@ -471,8 +487,9 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
                 continue
             letter = chr(65 + len(seams) % 26) + "'" * (len(seams) // 26)
             lengths = [length(panels[m].path(ids)) for m in (k, l)]
-            if (g.cuts[:, 0] == aw.CLOSURE).any() and \
-                    abs(v[ids][:, 1]).max() < 0.05 and v[ids][:, 0].mean() > 0:
+            slit = g.cuts[g.cuts[:, 0] == aw.CLOSURE]
+            if len(slit) and abs(v[ids][:, 1]).max() < 0.05 and \
+                    v[ids][:, 0].mean() > 0 and v[ids][:, 2].mean() < slit[0, 3]:
                 half, size = add_plackets((panels[k], panels[l]), v, ids, g)
                 print(f"  closure: {size:.0f} cm long, plackets overlap {2 * half:g} cm, "
                       f"tape {2 * half - 1:g} cm wide")
@@ -490,7 +507,7 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
         hits = 0
         for p, tree in zip(panels, trees):
             # nearest triangles; keep the exact projection
-            _, near = tree.query(c, k=6)
+            _, near = tree.query(c, k=30)
             best = None
             for k in near:
                 a, b, d = p.v[p.t[k]]
@@ -507,6 +524,12 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
         if hits == 0:
             raise RuntimeError(f"weld at {c} is on no panel")
         on_seam += hits > 1
+    # valve: roomiest spot between welds and edges on the left front
+    p = next(p for p in panels if p.name.startswith("front body left"))
+    room = [min([p.poly.exterior.distance(Point(q)),
+                 *np.linalg.norm(np.array(p.welds) - q, axis=1)]
+                + ([p.tape.distance(Point(q))] if p.tape else [])) for q in p.uv]
+    p.valve = p.uv[int(np.argmax(room))]
     return panels, seams, on_seam
 
 
@@ -572,6 +595,11 @@ def write_svg(path, title, panels, place, width, height, allowance):
             x, y = c + o
             s.append(f'<circle cx="{x:.3f}" cy="{height - y:.3f}" r="{aw.WELD_R}" '
                      'fill="none" stroke="#06c" stroke-width=".06"/>')
+        if p.valve is not None:
+            x, y = p.valve + o
+            s.append(f'<circle cx="{x:.2f}" cy="{height - y:.2f}" r=".6" fill="#f80"/>'
+                     f'<text x="{x:.2f}" y="{height - y + 1.8:.2f}" font-size="1" '
+                     'text-anchor="middle">valve (outer foil)</text>')
         for at, label in p.notches:
             a, b, c = notch_line(p, at)
             s.append(f'<polyline points="{pts(np.array([a, b]), o)}" fill="none" '
@@ -601,7 +629,8 @@ def write_svg(path, title, panels, place, width, height, allowance):
 def write_dxf(path, panels, place, allowance):
     """DXF R12 in millimetres; layers CUT, SEAM, WELD, NOTCH, TEXT, and
     for a closure SEAL (end of the air chambers) and TAPE."""
-    out = ["0", "SECTION", "2", "ENTITIES"]
+    out = ["0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "4", "0", "ENDSEC",
+           "0", "SECTION", "2", "ENTITIES"]              # unit 4 = millimetres
 
     def poly(layer, q, closed=True):
         out.extend(["0", "POLYLINE", "8", layer, "66", "1", "70", str(int(closed))])
@@ -621,6 +650,10 @@ def write_dxf(path, panels, place, allowance):
             x, y = (c + o) * 10
             out.extend(["0", "CIRCLE", "8", "WELD", "10", f"{x:.3f}", "20", f"{y:.3f}",
                         "40", f"{aw.WELD_R * 10:g}"])
+        if p.valve is not None:
+            x, y = (p.valve + o) * 10
+            out.extend(["0", "CIRCLE", "8", "VALVE", "10", f"{x:.3f}", "20", f"{y:.3f}",
+                        "40", "6"])
         for at, label in p.notches:
             a, b, c = notch_line(p, at)
             poly("NOTCH", np.array([a, b]) + o, closed=False)
@@ -640,6 +673,12 @@ def pattern(name, cfg):
     t0 = time.perf_counter()
     v, t = design_surface(g, cfg.res)
     print(f"{name}: surface {len(v)} verts, {len(boundary_loops(t))} openings")
+    slit = g.cuts[g.cuts[:, 0] == aw.CLOSURE]
+    for loop in boundary_loops(t):
+        ring = v[loop + loop[:1]]
+        c = ring.mean(axis=0)
+        print(f"  opening at y {c[1]:4.0f}, z {c[2]:4.0f}: {length(ring):5.1f} cm around"
+              + (", plus the closure" if len(slit) and abs(c[1]) < 2 and c[2] > 60 else ""))
     v, todo, used = make_panels(v, t, g, cfg.tol)
     panels, seams, on_seam = finish_panels(v, todo, g, aw.weld_centers(g, cfg.pitch))
     print(f"  seams: {', '.join(used)}")
