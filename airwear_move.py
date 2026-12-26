@@ -166,22 +166,29 @@ def linear(owner):
 
 
 def close_valve(obj, volume, cfg):
-    """Constant pressure while inflating, then a fixed amount of air."""
+    """Constant pressure while inflating, then a fixed amount of air.
+
+    Blender applies (target / volume - 1 + uniform) * factor. Its target is
+    limited to 10000, therefore the gas law is scaled to this target.
+    """
     s = obj.modifiers["Cloth"].settings
     s.use_pressure_volume = True
-    s.target_volume = volume
+    s.target_volume = target = min(volume, 10000.0)
+    weak, stiff = 1e-3, GAS * volume / target
     path = 'modifiers["Cloth"].settings.'
     obj.animation_data_clear()
-    for f in [1, 5, cfg.ramp] + list(range(cfg.inflated, WALK[0] - 1)):
-        t = float(ease((f - cfg.inflated) / (WALK[0] - 4 - cfg.inflated)))
-        s.pressure_factor = GAS ** t
-        s.uniform_pressure_force = min(max((f - 5) / (cfg.ramp - 5), 0), 1) / GAS ** t
+    hold = cfg.inflated
+    for f in range(1, WALK[0] - 1):
+        t = float(ease((f - hold) / (WALK[0] - 4 - hold)))
+        level = np.interp(f, *zip(*aw.pressure_steps(cfg)))
+        s.pressure_factor = factor = weak * (stiff / weak) ** t
+        s.uniform_pressure_force = level / factor + 1 - target / volume
         obj.keyframe_insert(path + "pressure_factor", frame=f)
         obj.keyframe_insert(path + "uniform_pressure_force", frame=f)
     linear(obj)
 
 
-def air(obj, frames, volume):
+def air(obj, frames):
     """Pressure in kPa for every frame, from the volume as Blender sees it."""
     tris = np.array([p.vertices[:] for p in obj.data.polygons])
     out = []
@@ -190,7 +197,7 @@ def air(obj, frames, volume):
         co = aw.positions(obj)
         v = np.einsum("ij,ij->", co[tris[:, 0]], np.cross(co[tris[:, 1]], co[tris[:, 2]])) / 6
         s = obj.modifiers["Cloth"].settings
-        out.append((volume / v - 1 + s.uniform_pressure_force) * s.pressure_factor
+        out.append((s.target_volume / v - 1 + s.uniform_pressure_force) * s.pressure_factor
                    * aw.PRESSURE_PA / 1000)
     return np.array(out)
 
@@ -254,6 +261,10 @@ def camera(room, body, cfg):
     """Camera, lights and floor belong to the room."""
     scene = bpy.context.scene
     scene.frame_end = cfg.frames
+    for m in bpy.data.materials:                   # no section view
+        if m.node_tree and "Cut" in m.node_tree.nodes:
+            m.node_tree.animation_data_clear()
+            m.node_tree.nodes["Cut"].inputs[1].default_value = 1e4
     for name in ("Target", "Camera", "Key", "Fill", "Rim"):
         o = bpy.data.objects[name]
         o.parent = room
@@ -275,7 +286,15 @@ def camera(room, body, cfg):
     bpy.ops.mesh.primitive_plane_add(size=2400, location=(0, 0, floor))
     plane = bpy.context.object
     plane.parent = room
-    for o, color in ((plane, (.32, .34, .37)), (bpy.data.objects.get("Stool"), (.25, .13, .06))):
+    stool, wood = bpy.data.objects.get("Stool"), (.25, .13, .06)
+    foot = None
+    if stool:                                      # only for the picture
+        high = stool.location.z - floor
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, -high / 2))
+        foot = bpy.context.object
+        foot.scale = (16, 16, high)
+        foot.parent = stool
+    for o, color in ((plane, (.32, .34, .37)), (stool, wood), (foot, wood)):
         if o:
             m = bpy.data.materials.new(o.name)
             shader = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
@@ -286,7 +305,7 @@ def camera(room, body, cfg):
 
 def report(obj, stress):
     """Print pressure and stress over time, write the pressure into the picture."""
-    kpa = air(obj, range(1, len(stress) + 1), obj["air"])
+    kpa = air(obj, range(1, len(stress) + 1))
     for name, a, b in (("standing", 90, 92), ("walking", *WALK), ("sitting down", *SIT),
                        ("seated", LAST - 40, LAST)):
         p, s = kpa[a - 1:b], stress[a - 1:b]

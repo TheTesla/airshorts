@@ -690,6 +690,15 @@ def rest_positions(obj):
     return co.reshape(-1, 3)
 
 
+def pressure_steps(cfg):
+    """Inflation as [(frame, pressure)]."""
+    if cfg.overpressure <= 1:
+        return [(5, 0.0), (cfg.ramp, cfg.pressure)]
+    high = cfg.overpressure * cfg.pressure         # irons out wrinkles
+    return [(5, 0.0), (0.6 * cfg.ramp, high), (0.8 * cfg.ramp, high),
+            (cfg.ramp, cfg.pressure)]
+
+
 def add_cloth(obj, edge, cfg):
     """Cloth with foil properties per area, converted to springs and vertices.
 
@@ -723,7 +732,7 @@ def add_cloth(obj, edge, cfg):
     edit = bpy.context.preferences.edit
     old, edit.keyframe_new_interpolation_type = \
         edit.keyframe_new_interpolation_type, 'LINEAR'
-    for frame, value in ((5, 0.0), (cfg.ramp, cfg.pressure)):
+    for frame, value in pressure_steps(cfg):
         s.uniform_pressure_force = value
         obj.keyframe_insert(path, frame=frame)
     edit.keyframe_new_interpolation_type = old
@@ -1033,6 +1042,8 @@ def parse_args():
     p.add_argument("--frames", type=int, default=80, help="simulated frames")
     p.add_argument("--ramp", type=int, default=55, help="full pressure from here")
     p.add_argument("--pressure", type=float, default=1.0)
+    p.add_argument("--overpressure", type=float, default=1.0,
+                   help="first inflate to this multiple of the pressure")
     p.add_argument("--modulus", type=float, default=200.0,
                    help="foil modulus per unit pressure, in cm")
     p.add_argument("--quality", type=int, default=8, help="solver steps/frame")
