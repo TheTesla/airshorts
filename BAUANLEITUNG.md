@@ -55,10 +55,12 @@ Gase.
 2. Vier Punkte im Abstand des Schnitts setzen (11 oder 14 cm), dann den Rand schließen.
 3. Mit verschiedenen Temperaturen und Zeiten probieren. Richtig ist die Einstellung, bei der
    beim Aufreißen die Folie reißt und nicht die Schweißung.
-4. Auf 3 kPa aufblasen und einen Tag liegen lassen. Danach auf 6 kPa gehen, unter einer Decke
-   und mit Abstand zum Gesicht. Hält das Kissen, passt die Einstellung.
+4. Auf 3 kPa aufblasen und einen Tag liegen lassen. Danach auf 10 kPa gehen (1 m
+   Wassersäule), unter einer Decke und mit Abstand zum Gesicht. Hält das Kissen, passt die
+   Einstellung. So viel Reserve ist nötig, weil der Druck beim Hinsetzen stark steigt.
 
-Ein Punkt trägt bei 3 kPa rund 30 N (11 cm Abstand) oder 50 N (14 cm Abstand).
+Ein Punkt trägt bei 3 kPa rund 30 N (11 cm Abstand) oder 50 N (14 cm Abstand), im Sitzen
+mehr als das Doppelte.
 
 ## Schritt für Schritt
 
@@ -152,7 +154,8 @@ mit Wasser gefüllt, genügt: Ein Ende ans Ventil, das andere bleibt offen. Steh
 einer Seite 30 cm höher als auf der anderen, sind es 3 kPa. Nie einen Kompressor benutzen, er
 zerreißt die Folie in Sekunden.
 
-Beim Hinsetzen wird Luft verdrängt und der Druck steigt. Setz dich beim ersten Mal nur mit
+Beim Hinsetzen wird Luft verdrängt und der Druck steigt: in der Simulation der Shorts von
+3 auf rund 7 kPa. Setz dich beim ersten Mal nur mit
 halbem Druck (15 cm Wassersäule) und langsam hin, und lies den Schlauch dabei ab.
 
 ## Sicherheit

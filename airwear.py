@@ -758,6 +758,23 @@ def add_cloth(obj, edge, cfg):
     cloth.point_cache.frame_end = cfg.frames
 
 
+BRACES_Y = 10.0                    # distance of the braces from the middle
+
+
+def add_braces(obj, stiffness):
+    """Hold the waistband at four places softly at its height, like braces."""
+    co = np.array([v.co[:] for v in obj.data.vertices])
+    group = obj.vertex_groups.new(name="Braces")
+    for front in (1, -1):
+        for side in (1, -1):
+            near = np.nonzero((co[:, 0] * front > 5) & (abs(co[:, 1] - side * BRACES_Y) < 2.0))[0]
+            top = near[co[near, 2] > co[near, 2].max() - 3.0]
+            group.add(top.tolist(), 0.8, 'REPLACE')
+    s = obj.modifiers["Cloth"].settings
+    s.vertex_group_mass = group.name
+    s.pin_stiffness = stiffness
+
+
 def standing_volume(obj, cfg):
     """Air at constant pressure in the resting pose, in cm3."""
     scene, cache = bpy.context.scene, obj.modifiers["Cloth"].point_cache
@@ -1099,6 +1116,8 @@ def parse_args():
                         "(default: what fits in after --frames)")
     p.add_argument("--seat", type=float, default=2.0,
                    help="room for the foil between seated body and stool in cm")
+    p.add_argument("--braces", type=float, nargs="?", const=1.0, metavar="STIFFNESS",
+                   help="hold the waistband of shorts or trousers with braces")
     p.add_argument("--no-welds", action="store_true", help="for comparison")
     p.add_argument("--samples", type=int, default=10)
     p.add_argument("--blend", help="save the baked scene here")
@@ -1123,6 +1142,7 @@ def main():
         if "air" in wear:
             import airwear_move
             airwear_move.report(wear, stress)
+            airwear_move.straps(wear)
     if cfg.out:
         write_video(os.path.abspath(cfg.out))
 
@@ -1187,6 +1207,8 @@ def simulate(cfg):
         room = airwear_move.furnish(moving, dummy, cfg.seat)
         scene.frame_set(1)
     add_cloth(wear, edge, cfg)
+    if cfg.braces:
+        add_braces(wear, cfg.braces)
     if not cfg.unequal_foils:
         use_equal_foils(wear, g)
     if cfg.move:

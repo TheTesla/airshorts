@@ -382,3 +382,62 @@ def report(obj, stress):
         label.body = f"air {kpa[k]:.1f} kPa, {aw.FOIL_MM:g} mm foil"
 
     bpy.app.handlers.frame_change_pre.append(update)
+
+
+def outline(points):
+    """Taut strap over the points (x, z): upper half of their convex hull."""
+    out = []
+    for p in points[np.lexsort((points[:, 1], points[:, 0]))][::-1]:
+        while len(out) > 1 and np.cross(out[-1] - out[-2], p - out[-2]) <= 0:
+            out.pop()
+        out.append(p)
+    return np.array(out)
+
+
+def straps(obj, frames=LAST, count=48, width=3.0):
+    """Two visible braces from the waistband over the shoulders."""
+    if "Braces" not in obj.vertex_groups:
+        return
+    scene, body = bpy.context.scene, bpy.data.objects["Body"]
+    k = obj.vertex_groups["Braces"].index
+    held = np.array([any(g.group == k for g in v.groups) for v in obj.data.vertices])
+    rest = aw.rest_positions(obj)
+    path = np.empty((frames, 2, count, 3))
+    for f in range(frames):
+        scene.frame_set(f + 1)
+        co, skin = aw.positions(obj), aw.positions(body)
+        for i, side in enumerate((1, -1)):
+            ends = [co[held & (rest[:, 0] * x > 0) & (rest[:, 1] * side > 0)].mean(axis=0)
+                    for x in (1, -1)]
+            y = side * aw.BRACES_Y
+            near = skin[(abs(skin[:, 1] - y) < 1.5) & (skin[:, 2] > ends[0][2] + 2)]
+            middle = near[:, [0, 2]].mean(axis=0)
+            away = near[:, [0, 2]] - middle
+            near = middle + away * (1 + 0.8 / np.linalg.norm(away, axis=1))[:, None]
+            between = near[(near[:, 0] < ends[0][0]) & (near[:, 0] > ends[1][0])]
+            line = outline(np.vstack([between, ends[0][[0, 2]], ends[1][[0, 2]]]))
+            at = np.r_[0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
+            t = np.linspace(0, at[-1], count)
+            path[f, i, :, 0] = np.interp(t, at, line[:, 0])
+            path[f, i, :, 2] = np.interp(t, at, line[:, 1])
+            path[f, i, :, 1] = np.interp(t / at[-1], [0, .3, .7, 1],
+                                         [ends[0][1], y, y, ends[1][1]])
+    half = np.array([0, width / 2, 0])
+    all_frames = np.stack([path - half, path + half], axis=3).reshape(frames, -1, 3)
+    faces = [(i * 2 * count + 2 * j + np.array([0, 1, 3, 2])).tolist()
+             for i in range(2) for j in range(count - 1)]
+    me = bpy.data.meshes.new("Straps")
+    me.from_pydata(all_frames[0].tolist(), [], faces)
+    o = bpy.data.objects.new("Straps", me)
+    scene.collection.objects.link(o)
+    m = bpy.data.materials.new("Straps")
+    shader = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    shader.inputs["Base Color"].default_value = (.03, .03, .035, 1)
+    me.materials.append(m)
+
+    def update(scene, *_):
+        f = min(max(scene.frame_current, 1), frames) - 1
+        me.vertices.foreach_set("co", all_frames[f].ravel())
+        me.update()
+
+    bpy.app.handlers.frame_change_pre.append(update)
