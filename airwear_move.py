@@ -40,6 +40,14 @@ def onto_surface(p, bones):
         p[i] -= d * aw.surface_normal(x, y, z, bones)
 
 
+@njit
+def normals_at(p, bones):
+    out = np.empty_like(p)
+    for i in range(len(p)):
+        out[i] = aw.surface_normal(p[i, 0], p[i, 1], p[i, 2], bones)
+    return out
+
+
 def pose(frame):
     """(hip left, hip right, knee left, knee right) in degrees, seated 0..1"""
     walk = float(ease((frame - WALK[0]) / 12) * ease((WALK[1] - frame) / 12))
@@ -127,6 +135,40 @@ class Body:
                 np.add.at(total, edges[:, 1], p[edges[:, 0]])
                 p = p + 0.3 * (total / n - p)
             onto_surface(p, bones)
+        return self.unfold(p, edges, n, bones)
+
+    def unfold(self, p, edges, n, bones):
+        """The grid must not overlap itself in the fold below the belly: there
+        the body would swallow the foil instead of keeping it out."""
+        def folded(t):
+            normal = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
+            out = normals_at(p[t].mean(axis=1), bones)
+            return np.einsum("ij,ij->i", normal, out) <= 0
+
+        for turn in range(400):
+            if turn % 20 == 0:                     # all of them only now and then
+                t = self.tris
+            bad = folded(t)
+            if not bad.any():
+                if len(t) == len(self.tris):
+                    break
+                t = self.tris
+                continue
+            near = np.zeros(len(p), dtype=bool)
+            near[t[bad]] = True
+            for _ in range(4):                     # and the neighbours
+                near[edges[near[edges].any(axis=1)]] = True
+            mine = edges[near[edges].any(axis=1)]
+            t = t[near[t].any(axis=1)]
+            for _ in range(3):
+                total = np.zeros_like(p)
+                np.add.at(total, mine[:, 0], p[mine[:, 1]])
+                np.add.at(total, mine[:, 1], p[mine[:, 0]])
+                p[near] += 0.5 * (total / n - p)[near]
+            q = p[near]
+            onto_surface(q, bones)
+            p[near] = q
+        self.folded = max(getattr(self, "folded", 0), int(folded(self.tris).sum()))
         return p
 
     def no_arm(self, rest):
@@ -148,6 +190,8 @@ def animate(obj, bones):
     """Shape keys with the bent body for every second frame."""
     body = Body(bones)
     me = obj.data
+    body.tris = np.array([(f.vertices[0], f.vertices[k], f.vertices[k + 1])
+                          for f in me.polygons for k in range(1, len(f.vertices) - 1)])
     rest = np.array([v.co[:] for v in me.vertices])
     edges = np.array([e.vertices[:] for e in me.edges])
     rest = body.skin(rest, edges, (0, 0, 0, 0), 0.0)
@@ -160,6 +204,7 @@ def animate(obj, bones):
             known[key] = body.skin(rest, edges, angles, sit)
         obj.shape_key_add(name=f"{f}").data.foreach_set("co", known[key].ravel())
         frames.append(f)
+    print(f"body: {body.folded} folded triangles in the worst pose")
     keys = me.shape_keys
     keys.use_relative = False
     for k in keys.key_blocks:

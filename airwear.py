@@ -753,6 +753,27 @@ def add_cloth(obj, edge, cfg):
     cloth.point_cache.frame_end = cfg.frames
 
 
+def standing_volume(obj, cfg):
+    """Air at constant pressure in the resting pose, in cm3."""
+    scene, cache = bpy.context.scene, obj.modifiers["Cloth"].point_cache
+    cache.frame_end = scene.frame_end = cfg.inflated
+    with bpy.context.temp_override(scene=scene, object=obj, active_object=obj):
+        bpy.ops.ptcache.bake_all(bake=True)
+    tris = np.array([p.vertices[:] for p in obj.data.polygons])
+    out = []
+    for f in (cfg.inflated - 4, cfg.inflated):
+        scene.frame_set(f)
+        co = positions(obj)
+        out.append(np.einsum("ij,ij->", co[tris[:, 0]],
+                             np.cross(co[tris[:, 1]], co[tris[:, 2]])) / 6)
+    print(f"standing: air {out[1]:.0f} cm3, 4 frames before {out[0]:.0f}")
+    with bpy.context.temp_override(scene=scene, object=obj, active_object=obj):
+        bpy.ops.ptcache.free_bake_all()
+    cache.frame_end = scene.frame_end = cfg.frames
+    scene.frame_set(1)
+    return out[1]
+
+
 def positions(obj):
     ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     co = np.empty(len(ev.data.vertices) * 3)
@@ -1068,9 +1089,9 @@ def parse_args():
     p.add_argument("--unequal-foils", action="store_true",
                    help="outer foil wider than the inner one, unlike the pattern")
     add_measures(p)
-    p.add_argument("--move", type=float, metavar="CM3",
+    p.add_argument("--move", type=float, metavar="CM3", nargs="?", const=-1.0,
                    help="walk and sit down with this much air at full pressure "
-                        "(the volume printed by a run without --move)")
+                        "(default: what fits in after --frames)")
     p.add_argument("--seat", type=float, default=2.0,
                    help="room for the foil between seated body and stool in cm")
     p.add_argument("--no-welds", action="store_true", help="for comparison")
@@ -1164,6 +1185,8 @@ def simulate(cfg):
     if not cfg.unequal_foils:
         use_equal_foils(wear, g)
     if cfg.move:
+        if cfg.move < 0:
+            cfg.move = standing_volume(wear, cfg)
         wear["air"] = cfg.move
         airwear_move.close_valve(wear, cfg.move, cfg)
     t0 = time.perf_counter()
