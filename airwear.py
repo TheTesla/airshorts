@@ -121,10 +121,16 @@ COLLAR = _below(69.0)
 # Foil does not stretch: without a slit the head (60 cm) does not fit through
 # the collar (57 cm).
 NECK_SLIT = [(CLOSURE, 3.0, 46.0, 1e3, 0)]
-NO_ARMS = [(ARM_L, 0, 0, 0, -1), (ARM_R, 0, 0, 0, -1)]
+
+
+def no_arms(bones):
+    """Body for trousers: arms close to a high waistband would fray it."""
+    return bones[bones[:, 8] < ARM_L]
+
+
 GARMENTS = {
     "shorts": Garment(AIRSHORTS, 0.0, np.array(_below(20.0) + _legs(90.0)), 3),
-    "trousers": Garment(BODY, 2.0, np.array(_waist(24.0) + _legs(126.0) + NO_ARMS), 3),
+    "trousers": Garment(no_arms(BODY), 2.0, np.array(_waist(24.0) + _legs(126.0)), 3),
     "tshirt": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(24.0)), 4),
     "pullover": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(49.0)), 4),
     # Hook-and-loop closure at the front, from the collar to below the hips:
@@ -271,13 +277,13 @@ def fitted(height, belly, chest=None, thigh=None):
     front = (CLOSURE, 3.0, up(-2.0))
     face = top - 11.5
 
-    def make(cuts, openings):
+    def make(cuts, openings, bones=bones):
         # 1 cm more room than on the dummy: girths grow when sitting down
         return Garment(bones, 3.0, np.array(cuts), openings)
 
     return bones, {
-        "shorts": make(waist + _legs(90.0 * k) + NO_ARMS, 3),
-        "trousers": make(waist + long_legs + NO_ARMS, 3),
+        "shorts": make(waist + _legs(90.0 * k), 3, no_arms(bones)),
+        "trousers": make(waist + long_legs, 3, no_arms(bones)),
         "tshirt": make(collar + slit + hem + _sleeves(24.0), 4),
         "pullover": make(collar + slit + hem + long_sleeves, 4),
         "suit": make(collar + long_legs + long_sleeves + [(*front, 1e3, 0)], 5),
