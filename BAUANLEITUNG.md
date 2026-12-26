@@ -145,6 +145,10 @@ hinten je 10 cm neben der Mitte. Nur im luftfreien Rand nähen oder schweißen, 
 Stück Stoff oder Folie als Verstärkung. Ohne Hosenträger rutscht der Bund beim Hinsetzen
 hinten bis auf den Sitz.
 
+Der allgemeine Schnitt `shorts` bildet die ursprünglichen Airshorts nach und ist hinten
+**nicht** erhöht. Zum Tragen besser einen Schnitt nach Maß erzeugen (`--height`, `--belly`),
+dort ist der Bund hinten 22 cm höher als vorn.
+
 ### 8. Prüfen
 
 1. Vorsichtig aufblasen, bis die Folie gerade glatt wird.
