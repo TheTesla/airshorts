@@ -271,9 +271,18 @@ def fitted(height, belly, chest=None, thigh=None):
           f"hips {girth(bones, up(8.0), (TORSO, LEG_L, LEG_R)):.0f}, thigh {thigh:.0f} cm, "
           f"depth of the belly {2 * rb:.0f} cm")
 
+    # Full of air the garments are about a tenth shorter than their foil. And
+    # sitting takes more length below the seat: without it a suit pulls the
+    # hood off the head. So suits get a deeper crotch and a wider seat.
+    roomy = bones.copy()
+    behind = (roomy[:, 8] == TORSO) & (roomy[:, 0] < 0) & (roomy[:, 2] < up(5.0))
+    roomy[behind, 0] -= 3.0
+    roomy[behind, 3] -= 2.0
+    roomy = np.vstack([roomy, (-2, 0, up(4.0), -2, 0, -5.0 - 8.0 + 9.0, 9, 9, TORSO)])
+
     collar, slit = _below(up(69.0)), [(CLOSURE, 3.0, 46.0, 1e3, 0)]
-    waist, hem = _waist(navel + 3.0), _above(up(6.0))
-    long_legs, long_sleeves = _legs(126.0 * k), _sleeves(0.317 * height)
+    waist, hem = _waist(navel + 3.0), _above(up(6.0) - 5.0)
+    long_legs, long_sleeves = _legs(126.0 * k + 8.0), _sleeves(0.317 * height + 6.0)
     front = (CLOSURE, 3.0, up(-2.0))
     face = top - 11.5
 
@@ -284,11 +293,11 @@ def fitted(height, belly, chest=None, thigh=None):
     return bones, {
         "shorts": make(waist + _legs(90.0 * k), 3, no_arms(bones)),
         "trousers": make(waist + long_legs, 3, no_arms(bones)),
-        "tshirt": make(collar + slit + hem + _sleeves(24.0), 4),
+        "tshirt": make(collar + slit + hem + _sleeves(26.5), 4),
         "pullover": make(collar + slit + hem + long_sleeves, 4),
-        "suit": make(collar + long_legs + long_sleeves + [(*front, 1e3, 0)], 5),
+        "suit": make(collar + long_legs + long_sleeves + [(*front, 1e3, 0)], 5, roomy),
         "suit_hood": make(long_legs + long_sleeves
-                          + [(*front, face, 0), (FACE, face, 8.0, 10.0, 0)], 5),
+                          + [(*front, face, 0), (FACE, face, 8.0, 10.0, 0)], 5, roomy),
     }
 
 
