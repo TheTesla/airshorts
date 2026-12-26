@@ -285,12 +285,15 @@ def candidate_seams(g):
         if aw.ARM_L in present:
             seams["armhole"] = lambda p: limb(p, (aw.ARM_L, aw.ARM_R))
         seams["waist"] = lambda p: limb(p, (aw.LEG_L, aw.LEG_R))
-        if (g.cuts[:, 4] == aw.COLLAR[0][4]).any():
-            seams["collar"] = lambda p: p[2] - 62.0
-        if (g.cuts[:, 0] == aw.FACE).any():
-            seams["hood"] = lambda p: p[2] - 70.0
-            seams["hood strip"] = lambda p: max(abs(p[1]) - 5.0, 70.0 - p[2],
-                                                 min(p[0], 87.0 - p[2]))
+        top = g.cuts[(g.cuts[:, 0] == aw.ANY) & (g.cuts[:, 3] == 1), 4]
+        if len(top) and top[0] > 50:
+            seams["collar"] = lambda p: p[2] - (top[0] - 7.0)
+        face = g.cuts[g.cuts[:, 0] == aw.FACE, 1]
+        if len(face):
+            neck = face[0] - 17.0
+            seams["hood"] = lambda p: p[2] - neck
+            seams["hood strip"] = lambda p: max(abs(p[1]) - 5.0, neck - p[2],
+                                                 min(p[0], face[0] - p[2]))
     return seams
 
 
@@ -331,7 +334,8 @@ def make_panels(v, t, g, tol):
                   f"instead of {todo[worst][2]['p95']:.1%}")
         helps = options and min(options)[0] <= 0.9 * todo[worst][2]["p95"]
         if helps and todo[worst][2]["p95"] > tol:
-            name = min(options)[1]
+            # Almost equal: the centre seam is easier to weld and mostly needed anyway.
+            name = min(options, key=lambda q: max(q[0], tol) * (1 if q[1] == "centre" else 1.15))[1]
         elif needs_centre and "centre" not in used:
             name = "centre"
         else:
@@ -438,7 +442,8 @@ class Panel:
 def panel_name(points, g):
     c = points.mean(axis=0)                        # left/right of the wearer
     side = "" if abs(c[1]) < 2 else " left" if c[1] > 0 else " right"
-    if (g.cuts[:, 0] == aw.FACE).any() and side == "" and points[:, 2].min() > 69:
+    face = g.cuts[g.cuts[:, 0] == aw.FACE, 1]
+    if len(face) and side == "" and points[:, 2].min() > face[0] - 18:
         return "hood strip"
     limbs = [aw.distance(*p, g.bones)[1] for p in points]
     limb = "sleeve" if np.mean(np.array(limbs) >= aw.ARM_L) > 0.5 else "body"
@@ -525,7 +530,8 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
             raise RuntimeError(f"weld at {c} is on no panel")
         on_seam += hits > 1
     # valve: roomiest spot between welds and edges on the left front
-    p = next(p for p in panels if p.name.startswith("front body left"))
+    p = max((p for p in panels if p.name.startswith("front body")),
+            key=lambda p: ("left" in p.name, p.poly.area))
     room = [min([p.poly.exterior.distance(Point(q)),
                  *np.linalg.norm(np.array(p.welds) - q, axis=1)]
                 + ([p.tape.distance(Point(q))] if p.tape else [])) for q in p.uv]
@@ -668,8 +674,7 @@ def write_dxf(path, panels, place, allowance):
         f.write("\n".join(out) + "\n")
 
 
-def pattern(name, cfg):
-    g = aw.GARMENTS[name]
+def pattern(name, g, cfg):
     t0 = time.perf_counter()
     v, t = design_surface(g, cfg.res)
     print(f"{name}: surface {len(v)} verts, {len(boundary_loops(t))} openings")
@@ -752,12 +757,14 @@ def main():
     p.add_argument("--roll", type=float, default=140.0, help="foil width in cm")
     p.add_argument("--pitch", type=float, default=aw.WELD_PITCH,
                    help="distance between dot welds in cm")
+    aw.add_measures(p)
     p.add_argument("--name", help="file name instead of the garment's")
     p.add_argument("--compare", action="store_true", help="compare flattening methods")
     cfg = p.parse_args(argv)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    for name in aw.GARMENTS if cfg.garment == "all" else [cfg.garment]:
-        pattern(name, cfg)
+    garments = aw.wardrobe(cfg)[1]
+    for name in garments if cfg.garment == "all" else [cfg.garment]:
+        pattern(name, garments[name], cfg)
 
 
 if __name__ == "__main__":

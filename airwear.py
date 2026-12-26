@@ -191,9 +191,108 @@ def surface_normal(x, y, z, bones):
     return n / np.sqrt((n * n).sum())
 
 
-def body_field():
-    bones = BODY
+# --------------------------------------------------------------------------
+# Made to measure
+# --------------------------------------------------------------------------
 
+BODY_HEIGHT = 194.5         # of BODY, standing with the legs together
+
+
+def girth(bones, z, limbs=(TORSO,)):
+    """Tape measure around the body at height z (convex outline)."""
+    bones = bones[np.isin(bones[:, 8], limbs)]
+    angle = np.arange(0, 2 * np.pi, np.pi / 90)
+    rays = np.stack([np.cos(angle), np.sin(angle)], axis=1)
+    r = np.zeros(len(rays))
+    for _ in range(120):
+        r -= 0.7 * np.array([distance(*q, z, bones)[0] for q in r[:, None] * rays])
+    return ((r[:, None] * rays) @ rays.T).max(axis=0).sum() * np.pi / 90
+
+
+def fitted(height, belly, chest=None, thigh=None):
+    """Body and garments for somebody's measures in cm.
+
+    Measures that are not given are estimated: chest 94 % of the belly, thigh
+    45 % of the belly plus 15 cm. The belly bulges to the front, the back
+    stays as straight as that of BODY.
+    """
+    chest = chest or 0.94 * belly
+    thigh = thigh or 0.45 * belly + 15.0
+    k = height / BODY_HEIGHT
+
+    def up(z):                                     # heights scale, girths do not
+        return PIVOT[2] + k * (z - PIVOT[2])
+
+    top = up(98.5)
+    navel = top - 0.4 * height
+    r = thigh / (2 * np.pi)
+    legs = _limb(LEG_L, PIVOT, LEG_DIR, [(27 * k, r + 1.5), (50 * k, r), (85 * k, 0.74 * r),
+                                         (134 * k, 7 * k)])
+    arms = _limb(ARM_L, SHOULDER, ARM_DIR, [(0, 7), (height / 6, 5.5), (height / 3, 4),
+                                            (0.42 * height, 4)])
+
+    def torso(rb, rc):
+        xb, xc = rb - 11.5, rc - 11.5
+        rows = [(0, 0, 55, 0, 0, top - 19, 7, 7, TORSO),
+                (0, 0, top - 13, 0, 0, top - 9.5, 9.5, 9.5, TORSO)]
+        for s in (1, -1):
+            rows += [(xb, 5 * s, navel - 6, xb, 5 * s, navel + 5, rb, rb, TORSO),
+                     (xb, 5 * s, navel + 5, xc, 8 * s, 46, rb, rc, TORSO)]
+        return np.array(rows)
+
+    def solve(target, measured):
+        a, b = 8.0, 30.0
+        for _ in range(16):
+            m = (a + b) / 2
+            a, b = (m, b) if measured(m) < target else (a, m)
+        return (a + b) / 2
+
+    rc = solve(chest, lambda q: girth(torso(q, q), 46.0))
+    rb = solve(belly, lambda q: girth(np.concatenate([legs, torso(q, rc)]), navel,
+                                      (TORSO, LEG_L, LEG_R)))
+    bones = np.concatenate([np.array(legs + arms), torso(rb, rc)])
+    print(f"body for {height:g} cm height: belly {belly:g}, chest {chest:.0f}, "
+          f"hips {girth(bones, up(8.0), (TORSO, LEG_L, LEG_R)):.0f}, thigh {thigh:.0f} cm, "
+          f"depth of the belly {2 * rb:.0f} cm")
+
+    collar, slit = _below(up(69.0)), [(CLOSURE, 3.0, 46.0, 1e3, 0)]
+    waist, hem = _below(navel + 3.0), _above(up(6.0))
+    long_legs, long_sleeves = _legs(126.0 * k), _sleeves(0.317 * height)
+    front = (CLOSURE, 3.0, up(-2.0))
+    face = top - 11.5
+
+    def make(cuts, openings):
+        # 1 cm more room than on the dummy: girths grow when sitting down
+        return Garment(bones, 3.0, np.array(cuts), openings)
+
+    return bones, {
+        "shorts": make(waist + _legs(90.0 * k) + NO_ARMS, 3),
+        "trousers": make(waist + long_legs + NO_ARMS, 3),
+        "tshirt": make(collar + slit + hem + _sleeves(24.0), 4),
+        "pullover": make(collar + slit + hem + long_sleeves, 4),
+        "suit": make(collar + long_legs + long_sleeves + [(*front, 1e3, 0)], 5),
+        "suit_hood": make(long_legs + long_sleeves
+                          + [(*front, face, 0), (FACE, face, 8.0, 10.0, 0)], 5),
+    }
+
+
+def add_measures(p):
+    p.add_argument("--height", type=float, help="body height in cm, made to measure")
+    p.add_argument("--belly", type=float, help="girth at the navel in cm")
+    p.add_argument("--chest", type=float, help="girth in cm, else estimated")
+    p.add_argument("--thigh", type=float, help="girth in cm, else estimated")
+
+
+def wardrobe(cfg):
+    """(body, garments) for the measures on the command line."""
+    if cfg.height and cfg.belly:
+        return fitted(cfg.height, cfg.belly, cfg.chest, cfg.thigh)
+    if cfg.height or cfg.belly or cfg.chest or cfg.thigh:
+        raise SystemExit("made to measure needs at least --height and --belly")
+    return BODY, GARMENTS
+
+
+def body_field(bones):
     @njit
     def field(p):
         return 1 if distance(p[0], p[1], p[2], bones)[0] < 0.0 else 0
@@ -944,6 +1043,7 @@ def parse_args():
     p.add_argument("--load", help="use a scene saved with --blend, no simulation")
     p.add_argument("--unequal-foils", action="store_true",
                    help="outer foil wider than the inner one, unlike the pattern")
+    add_measures(p)
     p.add_argument("--no-welds", action="store_true", help="for comparison")
     p.add_argument("--samples", type=int, default=10)
     p.add_argument("--blend", help="save the baked scene here")
@@ -974,7 +1074,8 @@ def simulate(cfg):
     scene = bpy.context.scene
     scene.frame_start, scene.frame_end = 1, cfg.frames
 
-    g = GARMENTS[cfg.garment]
+    body, garments = wardrobe(cfg)
+    g = garments[cfg.garment]
     welds = weld_centers(g, cfg.pitch)
     if cfg.no_welds:
         welds = welds[:0]
@@ -998,7 +1099,7 @@ def simulate(cfg):
     with_discs = len(wear.data.polygons)
     add_closure(wear, g)
 
-    dummy = xbl.render_to_blender(body_field(), 1.5, name="Body",
+    dummy = xbl.render_to_blender(body_field(body), 1.5, name="Body",
                                   min_val=-BOUNDS, max_val=BOUNDS)[0]
     dummy.modifiers.new("Collision", 'COLLISION')
     dummy.collision.thickness_outer = 0.2
