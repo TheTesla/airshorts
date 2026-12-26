@@ -363,7 +363,31 @@ def make_panels(v, t, g, tol):
             todo = [p for p, i in zip(todo, inside) if not i] + [(strip, uv, q)]
         else:
             print(f"    hood strip stays in pieces, p95 {q['p95']:.1%}")
-    return v, todo, used
+    return v, merge_splinters(v, todo, flat), used
+
+
+def merge_splinters(v, todo, flat, least=30.0):
+    """Pieces below `least` cm2 where two cuts nearly meet go to the neighbour
+    they share the longest edge with."""
+    def area(t):
+        return np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]),
+                              axis=1).sum() / 2
+
+    def edges(t):
+        return {tuple(sorted(e)) for tri in t.tolist()
+                for e in zip(tri, tri[1:] + tri[:1])}
+
+    todo = list(todo)
+    while (k := min(range(len(todo)), key=lambda i: area(todo[i][0]))) is not None:
+        if area(todo[k][0]) >= least:
+            return todo
+        small = todo.pop(k)[0]
+        mine = edges(small)
+        shared = [sum(np.linalg.norm(v[a] - v[b]) for a, b in mine & edges(p[0])) for p in todo]
+        n = int(np.argmax(shared))
+        print(f"    splinter of {area(small):.1f} cm2 joined to its neighbour")
+        whole = np.concatenate([todo[n][0], small])
+        todo[n] = (whole, *flat(v, whole))
 
 
 def _inherit(v, t, label, nv, nt):
