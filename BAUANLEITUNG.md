@@ -140,6 +140,11 @@ gestrichelten Linie rundum 1 cm breit verschweißen.
 
 Beine, Ärmel und unteren Rand wie in Schritt 5. Erst jetzt ist die Kammer dicht.
 
+Bei Shorts und Hose danach **vier Schlaufen für Hosenträger** auf den Saum setzen, vorn und
+hinten je 10 cm neben der Mitte. Nur im luftfreien Rand nähen oder schweißen, mit einem
+Stück Stoff oder Folie als Verstärkung. Ohne Hosenträger rutscht der Bund beim Hinsetzen
+hinten bis auf den Sitz.
+
 ### 8. Prüfen
 
 1. Vorsichtig aufblasen, bis die Folie gerade glatt wird.

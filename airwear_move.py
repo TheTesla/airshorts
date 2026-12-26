@@ -388,7 +388,10 @@ def outline(points):
     """Taut strap over the points (x, z): upper half of their convex hull."""
     out = []
     for p in points[np.lexsort((points[:, 1], points[:, 0]))][::-1]:
-        while len(out) > 1 and np.cross(out[-1] - out[-2], p - out[-2]) <= 0:
+        while len(out) > 1:
+            (ax, az), (bx, bz) = out[-1] - out[-2], p - out[-2]
+            if ax * bz - az * bx > 0:
+                break
             out.pop()
         out.append(p)
     return np.array(out)
@@ -403,6 +406,8 @@ def straps(obj, frames=LAST, count=48, width=3.0):
     held = np.array([any(g.group == k for g in v.groups) for v in obj.data.vertices])
     rest = aw.rest_positions(obj)
     path = np.empty((frames, 2, count, 3))
+    skin = aw.positions(body)
+    shoulder = skin[(abs(skin[:, 1]) > 13) & (abs(skin[:, 1]) < 15)][:, 2].max()
     for f in range(frames):
         scene.frame_set(f + 1)
         co, skin = aw.positions(obj), aw.positions(body)
@@ -410,7 +415,8 @@ def straps(obj, frames=LAST, count=48, width=3.0):
             ends = [co[held & (rest[:, 0] * x > 0) & (rest[:, 1] * side > 0)].mean(axis=0)
                     for x in (1, -1)]
             y = side * aw.BRACES_Y
-            near = skin[(abs(skin[:, 1] - y) < 1.5) & (skin[:, 2] > ends[0][2] + 2)]
+            near = skin[(abs(skin[:, 1] - y) < 1.5) & (skin[:, 2] > ends[0][2] + 2)
+                        & (skin[:, 2] < shoulder + 3)]
             middle = near[:, [0, 2]].mean(axis=0)
             away = near[:, [0, 2]] - middle
             near = middle + away * (1 + 0.8 / np.linalg.norm(away, axis=1))[:, None]
