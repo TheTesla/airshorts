@@ -281,8 +281,8 @@ def fitted(height, belly, chest=None, thigh=None):
     roomy = np.vstack([roomy, (-2, 0, up(4.0), -2, 0, -5.0 - 8.0 + 9.0, 9, 9, TORSO)])
 
     collar, slit = _below(up(69.0)), [(CLOSURE, 3.0, 46.0, 1e3, 0)]
-    waist, hem = _waist(navel + 3.0), _above(up(6.0) - 5.0)
-    long_legs, long_sleeves = _legs(126.0 * k + 8.0), _sleeves(0.317 * height + 6.0)
+    waist, hem = _waist(navel + 3.0), _above(up(6.0) - 9.0)
+    long_legs, long_sleeves = _legs(126.0 * k + 8.0), _sleeves(0.317 * height + 8.0)
     front = (CLOSURE, 3.0, up(-2.0))
     face = top - 11.5
 
@@ -293,7 +293,7 @@ def fitted(height, belly, chest=None, thigh=None):
     return bones, {
         "shorts": make(waist + _legs(90.0 * k), 3, no_arms(bones)),
         "trousers": make(waist + long_legs, 3, no_arms(bones)),
-        "tshirt": make(collar + slit + hem + _sleeves(26.5), 4),
+        "tshirt": make(collar + slit + hem + _sleeves(31.0), 4),
         "pullover": make(collar + slit + hem + long_sleeves, 4),
         "suit": make(collar + long_legs + long_sleeves + [(*front, 1e3, 0)], 5, roomy),
         "suit_hood": make(long_legs + long_sleeves
