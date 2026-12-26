@@ -741,13 +741,13 @@ def positions(obj):
 def measure(obj, body_obj, foil_tris, inner, outer, frames):
     """Print air volume, foil strain and contact with the body."""
     from mathutils.bvhtree import BVHTree
-    bvh = BVHTree.FromObject(body_obj, bpy.context.evaluated_depsgraph_get())
     ed = np.array([e.vertices[:] for e in obj.data.edges])
     rest_co = rest_positions(obj)
     rest = np.linalg.norm(rest_co[ed[:, 0]] - rest_co[ed[:, 1]], axis=1)
     rows = []
     for f in frames:
         bpy.context.scene.frame_set(f)
+        bvh = BVHTree.FromObject(body_obj, bpy.context.evaluated_depsgraph_get())
         co = positions(obj)
         a, b, c = (co[foil_tris[:, k]] for k in range(3))
         volume = np.einsum("ij,ij->", a, np.cross(b, c)) / 6
@@ -902,7 +902,7 @@ def show_stress(obj, stress, top):
         t = bpy.data.curves.new("Label", 'FONT')
         t.body, t.size = text, 0.14
         t.materials.append(ink)
-        attach("Label", t, x, y)
+        attach("Scale label", t, x, y)
 
 
 # --------------------------------------------------------------------------
@@ -946,7 +946,7 @@ def setup_picture(cfg, mats, low, high):
     scene = bpy.context.scene
     total = cfg.frames + 110                  # inflate, orbit, section view
     mid = (low[2] + high[2]) / 2
-    dist = max(3.3 * (high[2] - low[2]), 2.0 * (high[1] - low[1]))
+    dist = cfg.distance = max(3.3 * (high[2] - low[2]), 2.0 * (high[1] - low[1]))
     k = dist / 220                            # studio grows with the garment
     scene.frame_start, scene.frame_end = 1, total
 
@@ -1044,6 +1044,11 @@ def parse_args():
     p.add_argument("--unequal-foils", action="store_true",
                    help="outer foil wider than the inner one, unlike the pattern")
     add_measures(p)
+    p.add_argument("--move", type=float, metavar="CM3",
+                   help="walk and sit down with this much air at full pressure "
+                        "(the volume printed by a run without --move)")
+    p.add_argument("--seat", type=float, default=2.0,
+                   help="room for the foil between seated body and stool in cm")
     p.add_argument("--no-welds", action="store_true", help="for comparison")
     p.add_argument("--samples", type=int, default=10)
     p.add_argument("--blend", help="save the baked scene here")
@@ -1063,7 +1068,11 @@ def main():
     else:
         wear = simulate(cfg)
     if cfg.stress:
-        show_stress(wear, film_stress(wear, cfg), cfg.stress_top)
+        stress = film_stress(wear, cfg)
+        show_stress(wear, stress, cfg.stress_top)
+        if "air" in wear:
+            import airwear_move
+            airwear_move.report(wear, stress)
     if cfg.out:
         write_video(os.path.abspath(cfg.out))
 
@@ -1101,6 +1110,10 @@ def simulate(cfg):
 
     dummy = xbl.render_to_blender(body_field(body), 1.5, name="Body",
                                   min_val=-BOUNDS, max_val=BOUNDS)[0]
+    if cfg.move:
+        import airwear_move
+        cfg.inflated, cfg.frames = cfg.frames, airwear_move.LAST
+        moving = airwear_move.animate(dummy, body)
     dummy.modifiers.new("Collision", 'COLLISION')
     dummy.collision.thickness_outer = 0.2
     dummy.collision.cloth_friction = 5.0
@@ -1123,6 +1136,11 @@ def simulate(cfg):
     add_cloth(wear, edge, cfg)
     if not cfg.unequal_foils:
         use_equal_foils(wear, g)
+    if cfg.move:
+        wear["air"] = cfg.move
+        airwear_move.close_valve(wear, cfg.move, cfg)
+        room = airwear_move.furnish(moving, dummy, cfg.seat)
+        scene.frame_set(1)
     t0 = time.perf_counter()
     with bpy.context.temp_override(scene=scene, object=wear, active_object=wear):
         bpy.ops.ptcache.bake_all(bake=True)
@@ -1130,9 +1148,13 @@ def simulate(cfg):
         raise RuntimeError("cloth bake failed")
     print(f"baked in {time.perf_counter() - t0:.0f} s")
     n = cfg.frames
-    measure(wear, dummy, foil_tris, inner, outer, sorted({1, n // 4, n // 2, 3 * n // 4, n - 5, n}))
+    measure(wear, dummy, foil_tris, inner, outer,
+            sorted({1, n // 4, n // 2, 3 * n // 4, n - 5, n}) if not cfg.move
+            else [80, 91, 112, 122, 132, 188, 220, 235, 250, 290, 330])
 
     setup_picture(cfg, mats, rest.min(axis=0), rest.max(axis=0))
+    if cfg.move:
+        airwear_move.camera(room, moving, cfg)
     if cfg.blend:
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(cfg.blend), compress=True)
     return wear
