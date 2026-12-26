@@ -314,10 +314,12 @@ def make_panels(v, t, g, tol):
         return uv, quality(pv, pt, uv)
 
     todo = [(p, *flat(v, p)) for p in split(t, side)]
-    needs_centre = (g.cuts[:, 0] == aw.CLOSURE).any()     # opens along the centre
+    fixed = ["centre"] if (g.cuts[:, 0] == aw.CLOSURE).any() else []   # opens there
+    fixed += ["hood strip"] if "hood strip" in seams else []   # classic hood of three
     while True:
+        missing = [n for n in fixed if n not in used]
         worst = max(range(len(todo)), key=lambda i: todo[i][2]["p95"])
-        if todo[worst][2]["p95"] <= tol and (not needs_centre or "centre" in used):
+        if todo[worst][2]["p95"] <= tol and not missing:
             break
         # Cut the whole garment, so that seams meet and the sides stay equal.
         options = []
@@ -336,8 +338,8 @@ def make_panels(v, t, g, tol):
         if helps and todo[worst][2]["p95"] > tol:
             # Almost equal: the centre seam is easier to weld and mostly needed anyway.
             name = min(options, key=lambda q: max(q[0], tol) * (1 if q[1] == "centre" else 1.15))[1]
-        elif needs_centre and "centre" not in used:
-            name = "centre"
+        elif missing:
+            name = missing[0]
         else:
             print("    no further candidate seam helps")
             break
