@@ -110,7 +110,7 @@ def _below(z):
     return [(ANY, 0, 0, 1, z)]
 
 
-def _waist(front, rise=10.0):
+def _waist(front, rise=22.0):
     """Waistband that is `rise` cm higher at the back: bending and sitting
     down pull it down there."""
     n = np.array([rise, 0.0, 34.0]) / math.hypot(rise, 34.0)
@@ -731,7 +731,12 @@ def add_cloth(obj, edge, cfg):
     s.tension_damping = s.compression_damping = s.shear_damping = 5.0
     s.bending_damping = 0.5
     s.effector_weights.gravity = 0.02       # foil weight ~ 2 % of the pressure
-    s.use_pressure = True
+    # Blender applies (target / volume - 1 + uniform) * factor. Without a target
+    # it takes the volume of the rest shape, which is nearly zero for two foils
+    # on the same surface: "1" would mean no pressure at all. With a tiny factor
+    # the volume does not matter and the pressure is the one asked for.
+    s.use_pressure = s.use_pressure_volume = True
+    s.target_volume, s.pressure_factor = 1.0, 1e-3
     c = cloth.collision_settings
     c.use_collision = True
     c.distance_min = 0.25
@@ -746,7 +751,7 @@ def add_cloth(obj, edge, cfg):
     old, edit.keyframe_new_interpolation_type = \
         edit.keyframe_new_interpolation_type, 'LINEAR'
     for frame, value in pressure_steps(cfg):
-        s.uniform_pressure_force = value
+        s.uniform_pressure_force = value / s.pressure_factor + 1
         obj.keyframe_insert(path, frame=frame)
     edit.keyframe_new_interpolation_type = old
     cloth.point_cache.frame_start = 1
