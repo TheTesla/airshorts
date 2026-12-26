@@ -149,6 +149,10 @@ Der allgemeine Schnitt `shorts` bildet die ursprünglichen Airshorts nach und is
 **nicht** erhöht. Zum Tragen besser einen Schnitt nach Maß erzeugen (`--height`, `--belly`),
 dort ist der Bund hinten 22 cm höher als vorn.
 
+Bei den Anzügen fehlt beim Sitzen Länge am Rücken: In der Simulation zieht der Anzug die
+**Kapuze vom Kopf**, trotz tieferem Schritt. Vor dem Hinsetzen Kapuze absetzen und Luft
+ablassen. Wer viel sitzt, nimmt besser Hose mit Hosenträgern und Oberteil.
+
 ### 8. Prüfen
 
 1. Vorsichtig aufblasen, bis die Folie gerade glatt wird.
