@@ -13,6 +13,7 @@ import math
 import bpy
 import numpy as np
 from mathutils import Vector
+from numba import njit
 
 import airwear as aw
 
@@ -28,6 +29,15 @@ GAS = (101.3 + aw.PRESSURE_PA / 1000) / (aw.PRESSURE_PA / 1000)
 def ease(t):
     t = np.clip(t, 0, 1)
     return t * t * (3 - 2 * t)
+
+
+@njit
+def onto_surface(p, bones):
+    """Move every point towards the surface of the body, 3 cm at most."""
+    for i in range(len(p)):
+        x, y, z = p[i]
+        d = min(max(aw.distance(x, y, z, bones)[0], -3.0), 3.0)
+        p[i] -= d * aw.surface_normal(x, y, z, bones)
 
 
 def pose(frame):
@@ -82,6 +92,9 @@ class Body:
                     a, ra = c, rc
                 shin = float(sa > self.knee - 1)
                 a, b = (self.bend(q, side, hip, knee, 1.0, shin)[0] for q in (a, b))
+            elif limb == aw.TORSO and a[0] < 0 and a[2] < 20:
+                # buttocks get flat: the seat carries thighs and buttocks alike
+                a, b = a + (-3 * sit, 0, 9 * sit), b + (-2 * sit, 0, 0)
             elif limb == aw.TORSO:
                 # soft belly: thighs push it up and out, its girth grows
                 z = np.array([a[2], b[2]])
@@ -91,7 +104,7 @@ class Body:
                 a, b = a + (out[0], 0, up[0]), b + (out[1], 0, up[1])
                 ra, rb = ra + more[0], rb + more[1]
             rows.append((*a, *b, ra, rb, limb))
-        return np.array(rows)
+        return np.array(rows, dtype=float)
 
     def skin(self, rest, edges, angles, sit):
         """Vertices of the bent body: turned with the bones, then moved onto
@@ -99,7 +112,7 @@ class Body:
         bones = self.posed(angles, sit)
         left = ease((rest[:, 1] + 4) / 8)[:, None]
         p = np.zeros_like(rest)
-        no_arm = np.array([aw.distance(*q, self.bones)[1] < aw.ARM_L for q in rest])
+        no_arm = self.no_arm(rest)
         for side in (0, 1):
             s = (rest - aw.PIVOT) @ (aw.LEG_DIR * (1, 1 - 2 * side, 1))
             q = self.bend(rest, side, angles[side], angles[2 + side],
@@ -113,10 +126,13 @@ class Body:
                 np.add.at(total, edges[:, 0], p[edges[:, 1]])
                 np.add.at(total, edges[:, 1], p[edges[:, 0]])
                 p = p + 0.3 * (total / n - p)
-            for i, q in enumerate(p):
-                d = aw.distance(*q, bones)[0]
-                p[i] = q - np.clip(d, -3, 3) * aw.surface_normal(*q, bones)
+            onto_surface(p, bones)
         return p
+
+    def no_arm(self, rest):
+        if not hasattr(self, "_no_arm"):
+            self._no_arm = np.array([aw.distance(*q, self.bones)[1] < aw.ARM_L for q in rest])
+        return self._no_arm
 
     def ankles(self, angles):
         """Mean and lowest position of the ankles."""

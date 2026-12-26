@@ -110,6 +110,13 @@ def _below(z):
     return [(ANY, 0, 0, 1, z)]
 
 
+def _waist(front, rise=10.0):
+    """Waistband that is `rise` cm higher at the back: bending and sitting
+    down pull it down there."""
+    n = np.array([rise, 0.0, 34.0]) / math.hypot(rise, 34.0)
+    return [(ANY, *n, n @ (19.0, 0.0, front))]         # belly at x = 19, back at -15
+
+
 COLLAR = _below(69.0)
 # Foil does not stretch: without a slit the head (60 cm) does not fit through
 # the collar (57 cm).
@@ -117,7 +124,7 @@ NECK_SLIT = [(CLOSURE, 3.0, 46.0, 1e3, 0)]
 NO_ARMS = [(ARM_L, 0, 0, 0, -1), (ARM_R, 0, 0, 0, -1)]
 GARMENTS = {
     "shorts": Garment(AIRSHORTS, 0.0, np.array(_below(20.0) + _legs(90.0)), 3),
-    "trousers": Garment(BODY, 2.0, np.array(_below(24.0) + _legs(126.0) + NO_ARMS), 3),
+    "trousers": Garment(BODY, 2.0, np.array(_waist(24.0) + _legs(126.0) + NO_ARMS), 3),
     "tshirt": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(24.0)), 4),
     "pullover": Garment(BODY, 2.0, np.array(COLLAR + NECK_SLIT + _above(6.0) + _sleeves(49.0)), 4),
     # Hook-and-loop closure at the front, from the collar to below the hips:
@@ -235,6 +242,9 @@ def fitted(height, belly, chest=None, thigh=None):
         xb, xc = rb - 11.5, rc - 11.5
         rows = [(0, 0, 55, 0, 0, top - 19, 7, 7, TORSO),
                 (0, 0, top - 13, 0, 0, top - 9.5, 9.5, 9.5, TORSO)]
+        seat = 0.96 * thigh / (2 * np.pi)              # buttocks
+        rows += [(seat - 16, 7 * s, up(3), seat - 14.5, 7 * s, up(14), seat, seat, TORSO)
+                 for s in (1, -1)]
         for s in (1, -1):
             rows += [(xb, 5 * s, navel - 6, xb, 5 * s, navel + 5, rb, rb, TORSO),
                      (xb, 5 * s, navel + 5, xc, 8 * s, 46, rb, rc, TORSO)]
@@ -256,7 +266,7 @@ def fitted(height, belly, chest=None, thigh=None):
           f"depth of the belly {2 * rb:.0f} cm")
 
     collar, slit = _below(up(69.0)), [(CLOSURE, 3.0, 46.0, 1e3, 0)]
-    waist, hem = _below(navel + 3.0), _above(up(6.0))
+    waist, hem = _waist(navel + 3.0), _above(up(6.0))
     long_legs, long_sleeves = _legs(126.0 * k), _sleeves(0.317 * height)
     front = (CLOSURE, 3.0, up(-2.0))
     face = top - 11.5
@@ -362,6 +372,9 @@ def middle_surface(g, res=1.5):
 def surface_samples(g, count=24000, seed=1):
     """Evenly spread random points on the middle surface, symmetric in y."""
     v, t = middle_surface(g)
+    # The slit of a closure leaves a few faces inside the body.
+    deep = np.array([distance(*p, g.bones)[0] for p in v[t].mean(axis=1)])
+    t = t[deep > g.ease + THICK / 2 - 2.0]
     a, b, c = (v[t[:, k]] for k in range(3))
     area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
     rng = np.random.default_rng(seed)
@@ -1144,14 +1157,15 @@ def simulate(cfg):
         "material_index", np.where(disc, 1, 2 * (face >= with_discs)).astype(np.int32))
     wear.data.polygons.foreach_set("use_smooth", ~disc)
 
+    if cfg.move:                                   # jumps in time: before there is cloth
+        room = airwear_move.furnish(moving, dummy, cfg.seat)
+        scene.frame_set(1)
     add_cloth(wear, edge, cfg)
     if not cfg.unequal_foils:
         use_equal_foils(wear, g)
     if cfg.move:
         wear["air"] = cfg.move
         airwear_move.close_valve(wear, cfg.move, cfg)
-        room = airwear_move.furnish(moving, dummy, cfg.seat)
-        scene.frame_set(1)
     t0 = time.perf_counter()
     with bpy.context.temp_override(scene=scene, object=wear, active_object=wear):
         bpy.ops.ptcache.bake_all(bake=True)

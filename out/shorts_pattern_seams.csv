@@ -1,0 +1,7 @@
+order,place,seam,notches,piece 1,cm,piece 2,cm
+1,centre back,F,4,back body left,45.2,back body right,45.1
+2,centre front,A,4,front body left,45.1,front body right,45.1
+7,side,C,5,front body left,59.8,back body left,59.8
+7,side,E,5,front body right,59.8,back body right,59.8
+9,inside leg,B,2,front body left,26.7,back body left,26.6
+9,inside leg,D,2,front body right,26.7,back body right,26.6

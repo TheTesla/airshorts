@@ -15,7 +15,7 @@
 <circle cx="26.535" cy="55.262" r="1.2" fill="none" stroke="#06c" stroke-width=".06"/>
 <circle cx="9.798" cy="58.670" r="1.2" fill="none" stroke="#06c" stroke-width=".06"/>
 <circle cx="42.799" cy="51.231" r="1.2" fill="none" stroke="#06c" stroke-width=".06"/>
-<circle cx="24.47" cy="39.81" r=".6" fill="#f80"/><text x="24.47" y="41.61" font-size="1" text-anchor="middle">valve (outer foil)</text>
+<circle cx="39.62" cy="36.85" r="2.5" fill="none" stroke="#f80" stroke-width=".1"/><circle cx="39.62" cy="36.85" r=".25" fill="#f80"/><text x="39.62" y="33.95" font-size="1" text-anchor="middle">VALVE, outer foil only</text>
 <polyline points="5.109,41.965 4.396,41.604" fill="none" stroke="#000" stroke-width=".1"/>
 <text x="6.36" y="42.95" font-size="1" text-anchor="middle">A1</text>
 <polyline points="8.271,30.773 7.482,30.636" fill="none" stroke="#000" stroke-width=".1"/>

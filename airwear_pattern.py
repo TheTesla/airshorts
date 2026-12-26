@@ -17,6 +17,7 @@ Both foils of the chamber use the same pattern: cut every panel twice.
 """
 
 import argparse
+import math
 import os
 import time
 from collections import defaultdict
@@ -464,10 +465,67 @@ def add_plackets(panels, v, ids, g):
         p.tape = line.buffer(half - 0.5, cap_style="flat")
         sides = [line.offset_curve(d) for d in (half, -half)]
         inner = max(sides, key=lambda q: p.poly.buffer(0.01).intersection(q).length)
-        p.seal = np.array(inner.coords)
+        seal, centre = np.array(inner.coords), np.array(line.coords)
+        if v[ids[0], 2] > v[ids[-1], 2]:           # start both at the lower end
+            centre = centre[::-1]
+        if np.linalg.norm(seal[0] - centre[0]) > np.linalg.norm(seal[-1] - centre[0]):
+            seal = seal[::-1]
+        # The chambers must also be closed below the plackets.
+        p.seal = np.concatenate([centre[:1], seal])
         p.tape_text = ("LOOP tape, on the inside (upper placket)" if left
                        else "HOOK tape, on the outside (lower placket)")
     return half, length(v[ids])
+
+
+# in this order the pieces stay flat as long as possible
+PLACES = ["centre back", "centre front", "shoulder", "hood strip", "sleeve top", "armhole",
+          "side", "sleeve below", "inside leg"]
+
+
+def seam_place(a, b, points, arc):
+    """Where a seam is on the body, from the names of its panels."""
+    if "strip" in a + b:
+        return "hood strip"
+    if "sleeve" in a and "sleeve" in b:
+        # the arm goes down to the side; its lower seam is nearer to the body
+        axis = aw.SHOULDER * (1, np.sign(points[:, 1].mean()), 1)
+        down = aw.ARM_DIR * (1, np.sign(points[:, 1].mean()), 1)
+        across = np.cross(down, [1.0, 0, 0])
+        across *= np.sign(across[2])
+        return "sleeve top" if ((points - axis) @ across).mean() > 0 else "sleeve below"
+    if "sleeve" in a + b:
+        return "armhole"
+    if a.split()[0] == b.split()[0]:
+        return "centre " + a.split()[0]
+    if points[:, 2].mean() > 48:
+        return "shoulder"
+    middle = points[np.searchsorted(arc, arc[-1] / 2)]
+    leg = aw.PIVOT + (aw.PIVOT[2] - middle[2]) * np.array([0, math.tan(math.radians(15)), -1])
+    return "side" if abs(middle[1]) > leg[1] else "inside leg"
+
+
+VALVE_R = 2.5               # flange of the valve, needs a flat place
+
+
+def place_valve(panels, g):
+    """Left front, where nothing folds when sitting and a hand gets to: the
+    chest, or the thigh if the garment ends at the belly."""
+    p = max((p for p in panels if p.name.startswith("front body")),
+            key=lambda p: ("left" in p.name, p.poly.area))
+    z = p.v[:, 2]
+    low, high = (36.0, 52.0) if z.max() > 50 else (-26.0, -8.0)
+    room = [min([p.poly.exterior.distance(Point(q)),
+                 *np.linalg.norm(np.array(p.welds) - q, axis=1) - aw.WELD_R]
+                + ([p.tape.distance(Point(q)) - 1.0] if p.tape else [])) for q in p.uv]
+    ok = (z > low) & (z < high)
+    if high < 0:                                   # on the outer half of the thigh
+        ok &= abs(p.v[:, 1]) > (aw.PIVOT[2] - z) * math.tan(math.radians(15)) + 1
+    room = np.where(ok, room, -1.0)
+    p.valve = p.uv[int(np.argmax(room))]
+    print(f"  valve: height {z[int(np.argmax(room))]:.0f}, {room.max():.1f} cm to the "
+          "next weld, seam or closure")
+    if room.max() < VALVE_R + 0.5:
+        raise RuntimeError("no room for the valve")
 
 
 def finish_panels(v, todo, g, welds, spacing=12.0):
@@ -500,9 +558,11 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
                 half, size = add_plackets((panels[k], panels[l]), v, ids, g)
                 print(f"  closure: {size:.0f} cm long, plackets overlap {2 * half:g} cm, "
                       f"tape {2 * half - 1:g} cm wide")
-            seams.append((letter, panels[k].name, panels[l].name, length(v[ids]), *lengths))
             arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(v[ids], axis=0), axis=1))]
             n = max(1, round(arc[-1] / spacing))
+            names = panels[k].name, panels[l].name
+            seams.append((letter, *names, length(v[ids]), *lengths, n,
+                          seam_place(*names, v[ids], arc)))
             for i in range(n):
                 at = ids[abs(arc - (i + 0.5) / n * arc[-1]).argmin()]
                 for m in (k, l):
@@ -531,13 +591,7 @@ def finish_panels(v, todo, g, welds, spacing=12.0):
         if hits == 0:
             raise RuntimeError(f"weld at {c} is on no panel")
         on_seam += hits > 1
-    # valve: roomiest spot between welds and edges on the left front
-    p = max((p for p in panels if p.name.startswith("front body")),
-            key=lambda p: ("left" in p.name, p.poly.area))
-    room = [min([p.poly.exterior.distance(Point(q)),
-                 *np.linalg.norm(np.array(p.welds) - q, axis=1)]
-                + ([p.tape.distance(Point(q))] if p.tape else [])) for q in p.uv]
-    p.valve = p.uv[int(np.argmax(room))]
+    place_valve(panels, g)
     return panels, seams, on_seam
 
 
@@ -605,9 +659,11 @@ def write_svg(path, title, panels, place, width, height, allowance):
                      'fill="none" stroke="#06c" stroke-width=".06"/>')
         if p.valve is not None:
             x, y = p.valve + o
-            s.append(f'<circle cx="{x:.2f}" cy="{height - y:.2f}" r=".6" fill="#f80"/>'
-                     f'<text x="{x:.2f}" y="{height - y + 1.8:.2f}" font-size="1" '
-                     'text-anchor="middle">valve (outer foil)</text>')
+            s.append(f'<circle cx="{x:.2f}" cy="{height - y:.2f}" r="{VALVE_R}" fill="none" '
+                     f'stroke="#f80" stroke-width=".1"/><circle cx="{x:.2f}" '
+                     f'cy="{height - y:.2f}" r=".25" fill="#f80"/>'
+                     f'<text x="{x:.2f}" y="{height - y - VALVE_R - 0.4:.2f}" font-size="1" '
+                     'text-anchor="middle">VALVE, outer foil only</text>')
         for at, label in p.notches:
             a, b, c = notch_line(p, at)
             s.append(f'<polyline points="{pts(np.array([a, b]), o)}" fill="none" '
@@ -661,7 +717,7 @@ def write_dxf(path, panels, place, allowance):
         if p.valve is not None:
             x, y = (p.valve + o) * 10
             out.extend(["0", "CIRCLE", "8", "VALVE", "10", f"{x:.3f}", "20", f"{y:.3f}",
-                        "40", "6"])
+                        "40", f"{VALVE_R * 10:g}"])
         for at, label in p.notches:
             a, b, c = notch_line(p, at)
             poly("NOTCH", np.array([a, b]) + o, closed=False)
@@ -698,7 +754,7 @@ def pattern(name, g, cfg):
         if not p.poly.is_valid:
             raise RuntimeError(f"panel {p.name} overlaps itself")
     worst = 0.0
-    for letter, a, b, l3, la, lb in seams:
+    for letter, a, b, l3, la, lb, *_ in seams:
         worst = max(worst, abs(la - lb) / l3)
         print(f"  seam {letter}: {a} - {b}: {l3:.1f} cm, on the panels {la:.1f} / {lb:.1f}")
     print(f"  largest seam mismatch {worst:.2%}, {on_seam} welds lie across a seam")
@@ -727,6 +783,11 @@ def pattern(name, g, cfg):
              "allowance), blue: weld")
     write_svg(base + ".svg", title, panels, place, width, height, cfg.allowance)
     write_dxf(base + ".dxf", panels, place, cfg.allowance)
+    with open(base + "_seams.csv", "w") as f:
+        f.write("order,place,seam,notches,piece 1,cm,piece 2,cm\n")
+        for letter, a, b, _, la, lb, n, where in sorted(
+                seams, key=lambda q: (PLACES.index(q[-1]), q[0])):
+            f.write(f"{PLACES.index(where) + 1},{where},{letter},{n},{a},{la:.1f},{b},{lb:.1f}\n")
     print(f"  {base}.svg/.dxf: {width:.0f} x {height:.0f} cm per foil layer, "
           f"{time.perf_counter() - t0:.0f} s")
 

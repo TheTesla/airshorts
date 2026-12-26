@@ -1,0 +1,15 @@
+order,place,seam,notches,piece 1,cm,piece 2,cm
+1,centre back,L,5,back body left,64.0,back body right,63.9
+2,centre front,A,5,front body left,63.9,front body right,63.9
+3,shoulder,C,1,front body left,8.2,back body left,8.2
+3,shoulder,F,1,front body right,8.3,back body right,8.2
+5,sleeve top,H,3,front sleeve right,32.6,back sleeve right,32.6
+5,sleeve top,K,3,front sleeve left,32.6,back sleeve left,32.6
+6,armhole,B,3,front body left,39.3,front sleeve left,39.6
+6,armhole,E,3,front body right,39.2,front sleeve right,39.6
+6,armhole,M,3,back body left,39.3,back sleeve left,39.6
+6,armhole,N,3,back body right,39.3,back sleeve right,39.6
+7,side,D,3,front body left,30.5,back body left,30.4
+7,side,G,3,front body right,30.4,back body right,30.4
+8,sleeve below,I,1,front sleeve right,9.4,back sleeve right,9.4
+8,sleeve below,J,1,front sleeve left,9.3,back sleeve left,9.4
