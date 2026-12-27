@@ -173,6 +173,12 @@ halbem Druck (15 cm Wassersäule) und langsam hin, und lies den Schlauch dabei a
 
 ## Sicherheit
 
+- **Druck auf den Körper:** Wo die Innenfolie anliegt, drückt sie mit dem Luftdruck auf die
+  Haut. 3 kPa sind etwa 22 mmHg, beim Sitzen werden es rund 55 mmHg. Das kann die Durchblutung
+  behindern: nur kurz sitzen und sofort Luft ablassen, wenn etwas kribbelt, taub wird oder
+  sich verfärbt. Bei Durchblutungsstörungen oder nach einer Thrombose vorher ärztlich fragen.
+- **Nicht praller als 3 kPa** im Stehen. Bei 6 kPa steigt der Druck beim Sitzen auf 9 bis
+  11 kPa, ohne dass die Kapuze besser hält.
 - Die Kapuze darf Mund und Nase nie bedecken. Nie darin schlafen, nie ein Kind unbeaufsichtigt
   damit lassen.
 - Folie lässt keinen Schweiß durch. Nur kurz tragen und bei Hitze gar nicht.
